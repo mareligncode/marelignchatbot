@@ -6,6 +6,7 @@ import Note from '../models/Note.js'
 import MessageLog from '../models/MessageLog.js'
 import ContactRequest from '../models/ContactRequest.js'
 import ContactSession from '../models/ContactSession.js'
+import UserPreference from '../models/UserPreference.js'
 import {
   askAssistant,
   detectLanguage,
@@ -16,6 +17,15 @@ import {
   isAiConfigured,
   parseTextAndCategory,
 } from '../services/assistantService.js'
+import {
+  BUTTON_REGEX,
+  MENU_BUTTONS,
+  getContactSteps,
+  getLanguageLabel,
+  getLanguagePickerRows,
+  getMainMenuRows,
+  t,
+} from '../services/i18n.js'
 import { checkRateLimit } from '../services/rateLimiter.js'
 
 let botInstance = null
@@ -33,11 +43,6 @@ function getAllowedOwnerIds() {
     .filter(Boolean)
 }
 
-/**
- * Anyone can chat with Marelign's bot publicly.
- * Private admin commands (/task, /tasks, /done, /note, /notes) are restricted
- * to ALLOWED_TELEGRAM_IDS once you set your ID in backend/.env.
- */
 function isOwner(ctx) {
   const allowed = getAllowedOwnerIds()
   if (allowed.length === 0) return true
@@ -56,6 +61,46 @@ function getCommandArg(ctx) {
   return text.slice(firstSpace + 1).trim()
 }
 
+// --- USER LANGUAGE PREFERENCES (MongoDB + in-memory fallback) ---
+const langFallbackCache = new Map()
+
+async function getUserLangPref(userId) {
+  if (!userId) return 'auto'
+  if (isDbConnected()) {
+    try {
+      const doc = await UserPreference.findOne({ telegramUserId: userId }).lean()
+      if (doc?.language) return doc.language
+    } catch (error) {
+      console.error('[Bot] Failed to load language preference:', error.message)
+    }
+  }
+  return langFallbackCache.get(userId) || 'auto'
+}
+
+async function setUserLangPref(userId, language) {
+  if (!userId) return
+  langFallbackCache.set(userId, language)
+  if (isDbConnected()) {
+    try {
+      await UserPreference.findOneAndUpdate(
+        { telegramUserId: userId },
+        { $set: { language, updatedAt: new Date() } },
+        { upsert: true },
+      )
+    } catch (error) {
+      console.error('[Bot] Failed to save language preference:', error.message)
+    }
+  }
+}
+
+async function resolveLang(ctx, sampleText = '') {
+  const userId = String(ctx.from?.id || '')
+  const pref = await getUserLangPref(userId)
+  const resolved = detectLanguage(sampleText || ctx.message?.text || '', pref)
+  return { pref, lang: resolved }
+}
+
+// --- LOGGING ---
 async function saveLog(ctx, command, userMessage, botReply, usedAi = false) {
   if (!isDbConnected()) return
   try {
@@ -73,7 +118,7 @@ async function saveLog(ctx, command, userMessage, botReply, usedAi = false) {
   }
 }
 
-// Fallback in-memory session map (used only if MongoDB is disconnected)
+// --- CONTACT SESSION STORAGE (MongoDB + in-memory fallback) ---
 const contactSessions = new Map()
 
 async function getContactSession(userId) {
@@ -133,19 +178,6 @@ async function clearContactSession(userId) {
   }
 }
 
-const CONTACT_STEPS = [
-  { key: 'name', question: '1/4) What is your name?' },
-  { key: 'business', question: '2/4) What is your business or page name?' },
-  {
-    key: 'need',
-    question: '3/4) What do you need help with? (e.g., Facebook Ads, Telegram bot, website, social media)',
-  },
-  {
-    key: 'contact',
-    question: '4/4) What is your phone number or Telegram @username so I can reach you?',
-  },
-]
-
 function getOwnerChatId() {
   const explicit = process.env.OWNER_CHAT_ID?.trim()
   if (explicit) return explicit
@@ -153,47 +185,24 @@ function getOwnerChatId() {
   return allowed[0] || ''
 }
 
-function getCancelKeyboard() {
-  return Markup.keyboard([['Cancel']]).resize()
+function getMainMenuKeyboard(lang = 'en') {
+  return Markup.keyboard(getMainMenuRows(lang)).resize()
 }
 
-function getRateLimitMessage(text, retryAfterSeconds) {
-  if (detectLanguage(text) === 'am') {
-    return `⏳ ብዙ መልዕክቶችን በፍጥነት ልከዋል። እባክዎ ${retryAfterSeconds} ሰከንድ ቆይተው እንደገና ይሞክሩ ወይም «Contact me» የሚለውን ቁልፍ ይጫኑ።`
-  }
-  return `⏳ You're sending messages a bit fast. Please wait ${retryAfterSeconds}s and try again, or tap "Contact me" to reach me directly.`
+function getCancelKeyboard(lang = 'en') {
+  const label = (MENU_BUTTONS[lang] || MENU_BUTTONS.en).cancel
+  return Markup.keyboard([[label]]).resize()
 }
 
-// Persistent menu buttons shown right under the Telegram chat box
-function getMainMenuKeyboard() {
-  return Markup.keyboard([
-    ['About me', 'Services'],
-    ['My work', 'Prices'],
-    ['Contact me'],
-  ]).resize()
+function getLanguageKeyboard() {
+  return Markup.keyboard(getLanguagePickerRows()).resize()
 }
 
-async function replyAndLog(ctx, command, replyText, usedAi = false, withMenu = true) {
+async function replyAndLog(ctx, command, replyText, usedAi = false, lang = 'en') {
   const userMessage = ctx.message?.text || command
   await saveLog(ctx, command, userMessage, replyText, usedAi)
   const safeText = replyText.length > 4000 ? `${replyText.slice(0, 3997)}...` : replyText
-  return withMenu ? ctx.reply(safeText, getMainMenuKeyboard()) : ctx.reply(safeText)
-}
-
-function getPublicHelpText(persona) {
-  return [
-    `👇 Tap a button below or type any message and I'll reply as ${persona.displayName}!`,
-    ``,
-    `Quick Commands:`,
-    `• /about — About me`,
-    `• /services — Services I offer`,
-    `• /work — My work & projects`,
-    `• /prices — Starting prices`,
-    `• /contact — Contact me`,
-    `• /adidea <topic> — Get a Facebook Ad idea`,
-    `• /hooks <topic> — Get 3 social media content hooks`,
-    `• /ask <question> — Ask me anything`,
-  ].join('\n')
+  return ctx.reply(safeText, getMainMenuKeyboard(lang))
 }
 
 function getOwnerHelpText() {
@@ -203,7 +212,7 @@ function getOwnerHelpText() {
     `• /task <text> — Add a task (#dev #social #ads #ai #personal)`,
     `• /tasks — Show pending tasks`,
     `• /done <number> — Mark task # as done`,
-    `• /note <text> — Save a quick note or ad copy`,
+    `• /note <text> — Save a quick note or fact`,
     `• /notes — Show latest 5 notes`,
     `• /status — Check DB, AI mode, and your Telegram ID`,
   ].join('\n')
@@ -238,133 +247,130 @@ export async function startTelegramBot() {
 
   bot.start(async (ctx) => {
     const persona = await getPersona()
-    const visitor = getVisitorName(ctx)
+    const { lang } = await resolveLang(ctx, '')
+    const strings = t(lang)
     const parts = [
-      `Selam ${visitor}! 👋`,
-      `I'm ${persona.displayName} — ${persona.headline} based in ${persona.location}.`,
+      strings.welcome(getVisitorName(ctx), persona),
       ``,
-      `Ask me anything about web/MERN development, Telegram bots, social media, Facebook Ads, or AI — I'll respond right here!`,
-      ``,
-      getPublicHelpText(persona),
+      strings.help(persona.displayName),
     ]
     if (isOwner(ctx) && getAllowedOwnerIds().length > 0) {
       parts.push(getOwnerHelpText())
     }
-    await replyAndLog(ctx, '/start', parts.join('\n'))
+    await replyAndLog(ctx, '/start', parts.join('\n'), false, lang)
   })
 
   bot.help(async (ctx) => {
     const persona = await getPersona()
+    const { lang } = await resolveLang(ctx, '')
+    const strings = t(lang)
     const text =
       isOwner(ctx) && getAllowedOwnerIds().length > 0
-        ? `${getPublicHelpText(persona)}\n${getOwnerHelpText()}`
-        : getPublicHelpText(persona)
-    await replyAndLog(ctx, '/help', text)
+        ? `${strings.help(persona.displayName)}\n${getOwnerHelpText()}`
+        : strings.help(persona.displayName)
+    await replyAndLog(ctx, '/help', text, false, lang)
   })
+
+  // --- LANGUAGE SWITCHER (English / አማርኛ / Afaan Oromoo / Auto) ---
+  async function sendLanguagePicker(ctx) {
+    await clearContactSession(String(ctx.from?.id || ''))
+    const userId = String(ctx.from?.id || '')
+    const pref = await getUserLangPref(userId)
+    const lang = pref === 'auto' ? 'en' : pref
+    const promptText = t(lang).langPrompt(getLanguageLabel(pref))
+    await saveLog(ctx, '/lang', ctx.message?.text || 'Language', promptText, false)
+    return ctx.reply(promptText, getLanguageKeyboard())
+  }
+
+  async function applyLanguageChoice(ctx, newPref) {
+    const userId = String(ctx.from?.id || '')
+    await setUserLangPref(userId, newPref)
+    const menuLang = newPref === 'auto' ? 'en' : newPref
+    const msg = t(menuLang).langUpdated(getLanguageLabel(newPref))
+    await replyAndLog(ctx, '/lang', msg, false, menuLang)
+  }
+
+  bot.command('lang', sendLanguagePicker)
+  bot.hears(BUTTON_REGEX.language, sendLanguagePicker)
+  bot.hears(/^english$/i, (ctx) => applyLanguageChoice(ctx, 'en'))
+  bot.hears(/^(አማርኛ|amharic)$/i, (ctx) => applyLanguageChoice(ctx, 'am'))
+  bot.hears(/^(afaan oromoo|afaan oromo|oromo|oromoo)$/i, (ctx) => applyLanguageChoice(ctx, 'om'))
+  bot.hears(/^(auto|auto \(detect\))$/i, (ctx) => applyLanguageChoice(ctx, 'auto'))
 
   // --- PUBLIC PROFILE BUTTONS & COMMANDS (Stored in MongoDB) ---
   async function sendAboutMe(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
+    const { lang } = await resolveLang(ctx, ctx.message?.text)
     const persona = await getPersona()
-    const reply = [
-      `👋 About Me — ${persona.displayName}`,
-      `${persona.headline} · ${persona.location}`,
-      ``,
-      persona.bio,
-    ].join('\n')
-    await replyAndLog(ctx, '/about', reply)
+    await replyAndLog(ctx, '/about', t(lang).aboutHeader(persona), false, lang)
   }
 
   async function sendServices(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
+    const { lang } = await resolveLang(ctx, ctx.message?.text)
     const persona = await getPersona()
-    const reply = [
-      `🛠️ Services I Offer:`,
-      ``,
-      persona.services,
-      ``,
-      `Tap "Prices" to see starting packages, or tap "Contact me" to send a request!`,
-    ].join('\n')
-    await replyAndLog(ctx, '/services', reply)
+    await replyAndLog(ctx, '/services', t(lang).servicesHeader(persona), false, lang)
   }
 
   async function sendMyWork(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
+    const { lang } = await resolveLang(ctx, ctx.message?.text)
     const persona = await getPersona()
-    const reply = [
-      `💼 My Work & Projects:`,
-      ``,
-      persona.myWork,
-      ``,
-      `Want something like this for your business? Tap "Contact me"!`,
-    ].join('\n')
-    await replyAndLog(ctx, '/work', reply)
+    await replyAndLog(ctx, '/work', t(lang).workHeader(persona), false, lang)
   }
 
   async function sendPrices(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
+    const { lang } = await resolveLang(ctx, ctx.message?.text)
     const persona = await getPersona()
-    const reply = [
-      `💰 Prices & Packages:`,
-      ``,
-      persona.prices,
-    ].join('\n')
-    await replyAndLog(ctx, '/prices', reply)
+    await replyAndLog(ctx, '/prices', t(lang).pricesHeader(persona), false, lang)
   }
 
   async function startContactFlow(ctx) {
     const userId = String(ctx.from?.id || '')
+    const { lang } = await resolveLang(ctx, ctx.message?.text)
     const persona = await getPersona()
+    const steps = getContactSteps(lang)
     await saveContactSession(userId, { stepIndex: 0, data: {} })
 
-    const intro = [
-      `📩 Let's get in touch — ${persona.displayName}`,
-      ``,
-      persona.contactInfo,
-      ``,
-      `To send me a quick request, please answer 4 short questions (tap Cancel anytime):`,
-      ``,
-      CONTACT_STEPS[0].question,
-    ].join('\n')
-
+    const intro = t(lang).contactIntro(persona, steps[0].question)
     await saveLog(ctx, '/contact', ctx.message?.text || 'Contact me', intro, false)
-    return ctx.reply(intro, getCancelKeyboard())
+    return ctx.reply(intro, getCancelKeyboard(lang))
   }
 
   async function cancelContactFlow(ctx) {
     const userId = String(ctx.from?.id || '')
+    const { lang } = await resolveLang(ctx, ctx.message?.text)
     const existing = await getContactSession(userId)
     if (!existing) {
-      await replyAndLog(ctx, '/cancel', 'Nothing to cancel right now. Choose an option below!')
+      await replyAndLog(ctx, '/cancel', t(lang).cancelNothing, false, lang)
       return
     }
     await clearContactSession(userId)
-    await replyAndLog(
-      ctx,
-      '/cancel',
-      'Request cancelled. No problem—tap any button below or ask me anything!',
-    )
+    await replyAndLog(ctx, '/cancel', t(lang).cancelDone, false, lang)
   }
 
   bot.command('about', sendAboutMe)
-  bot.hears(/^about me$/i, sendAboutMe)
+  bot.hears(BUTTON_REGEX.about, sendAboutMe)
 
   bot.command('services', sendServices)
-  bot.hears(/^services$/i, sendServices)
+  bot.hears(BUTTON_REGEX.services, sendServices)
 
   bot.command('work', sendMyWork)
-  bot.hears(/^my work$/i, sendMyWork)
+  bot.hears(BUTTON_REGEX.work, sendMyWork)
 
   bot.command('prices', sendPrices)
-  bot.hears(/^prices$/i, sendPrices)
+  bot.hears(BUTTON_REGEX.prices, sendPrices)
 
   bot.command('contact', startContactFlow)
-  bot.hears(/^contact me$/i, startContactFlow)
+  bot.hears(BUTTON_REGEX.contact, startContactFlow)
 
   bot.command('cancel', cancelContactFlow)
-  bot.hears(/^cancel$/i, cancelContactFlow)
+  bot.hears(BUTTON_REGEX.cancel, cancelContactFlow)
 
   bot.command('status', async (ctx) => {
+    const userId = String(ctx.from?.id || '')
+    const pref = await getUserLangPref(userId)
     const ownerCheck = isOwner(ctx)
     const pendingCount =
       ownerCheck && isDbConnected() ? await Task.countDocuments({ completed: false }) : 'Private'
@@ -372,212 +378,218 @@ export async function startTelegramBot() {
     const reply = [
       `📊 Bot Status`,
       `• Time (Addis Ababa): ${getCurrentLocalTime()}`,
+      `• Language setting: ${getLanguageLabel(pref)}`,
       `• AI Replies: ${isAiConfigured() ? '✅ Active' : '🆓 Free Built-In Mode'}`,
       `• Database: ${isDbConnected() ? '✅ Connected' : '❌ Disconnected'}`,
       `• Pending tasks: ${pendingCount}`,
       `• Saved notes: ${noteCount}`,
       `• Your Telegram ID: ${ctx.from?.id}`,
     ].join('\n')
-    await replyAndLog(ctx, '/status', reply)
+    await replyAndLog(ctx, '/status', reply, false, pref === 'auto' ? 'en' : pref)
   })
 
   // --- OWNER-ONLY COMMANDS (Protected by ALLOWED_TELEGRAM_IDS) ---
   bot.command('task', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
     if (!isOwner(ctx)) {
-      await replyAndLog(ctx, '/task', 'This command is private for managing my personal tasks. Feel free to send me any question instead!')
+      await replyAndLog(ctx, '/task', 'This command is private. Ask me anything about my work instead!', false, lang)
       return
     }
     const arg = getCommandArg(ctx)
     if (!arg) {
-      await replyAndLog(ctx, '/task', 'Usage: /task Fix Meta pixel #ads')
+      await replyAndLog(ctx, '/task', 'Usage: /task Fix Meta pixel #ads', false, lang)
       return
     }
     if (!isDbConnected()) {
-      await replyAndLog(ctx, '/task', 'MongoDB is not connected yet. Check MONGODB_URI in backend/.env.')
+      await replyAndLog(ctx, '/task', 'MongoDB is not connected yet.', false, lang)
       return
     }
     const { text, category } = parseTextAndCategory(arg, 'personal')
-    const task = await Task.create({
-      title: text,
-      category,
-      source: 'telegram',
-    })
+    const task = await Task.create({ title: text, category, source: 'telegram' })
     await replyAndLog(
       ctx,
       '/task',
-      `✅ Task saved!\n"${task.title}"\nCategory: ${task.category.toUpperCase()}\n\nUse /tasks to view your list.`,
+      `✅ Task saved!\n"${task.title}"\nCategory: ${task.category.toUpperCase()}`,
+      false,
+      lang,
     )
   })
 
   bot.command('tasks', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
     if (!isOwner(ctx)) {
-      await replyAndLog(ctx, '/tasks', 'This command is private. Ask me anything about my work or services instead!')
+      await replyAndLog(ctx, '/tasks', 'This command is private.', false, lang)
       return
     }
     if (!isDbConnected()) {
-      await replyAndLog(ctx, '/tasks', 'MongoDB is not connected yet. Check MONGODB_URI in backend/.env.')
+      await replyAndLog(ctx, '/tasks', 'MongoDB is not connected yet.', false, lang)
       return
     }
     const tasks = await Task.find({ completed: false }).sort({ createdAt: 1 }).limit(20)
     if (tasks.length === 0) {
-      await replyAndLog(ctx, '/tasks', '🎉 No pending tasks! Add one with /task <text>.')
+      await replyAndLog(ctx, '/tasks', '🎉 No pending tasks! Add one with /task <text>.', false, lang)
       return
     }
-    const lines = tasks.map((t, i) => `${i + 1}. [${t.category.toUpperCase()}] ${t.title}`)
-    const reply = [
-      `📝 Pending Tasks (${tasks.length}):`,
-      '',
-      ...lines,
-      '',
-      'Mark one done with /done <number> (example: /done 1)',
-    ].join('\n')
-    await replyAndLog(ctx, '/tasks', reply)
+    const lines = tasks.map((item, i) => `${i + 1}. [${item.category.toUpperCase()}] ${item.title}`)
+    await replyAndLog(
+      ctx,
+      '/tasks',
+      `📝 Pending Tasks (${tasks.length}):\n\n${lines.join('\n')}\n\nUse /done <number>`,
+      false,
+      lang,
+    )
   })
 
   bot.command('done', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
     if (!isOwner(ctx)) {
-      await replyAndLog(ctx, '/done', 'This command is private.')
+      await replyAndLog(ctx, '/done', 'This command is private.', false, lang)
       return
     }
-    const arg = getCommandArg(ctx)
-    const num = Number.parseInt(arg, 10)
+    const num = Number.parseInt(getCommandArg(ctx), 10)
     if (!num || num < 1) {
-      await replyAndLog(ctx, '/done', 'Usage: /done 1 (use /tasks to see task numbers)')
+      await replyAndLog(ctx, '/done', 'Usage: /done 1', false, lang)
       return
     }
     if (!isDbConnected()) {
-      await replyAndLog(ctx, '/done', 'MongoDB is not connected yet.')
+      await replyAndLog(ctx, '/done', 'MongoDB is not connected yet.', false, lang)
       return
     }
     const tasks = await Task.find({ completed: false }).sort({ createdAt: 1 }).limit(20)
     const target = tasks[num - 1]
     if (!target) {
-      await replyAndLog(ctx, '/done', `Could not find pending task #${num}. Send /tasks to check the list.`)
+      await replyAndLog(ctx, '/done', `Could not find pending task #${num}.`, false, lang)
       return
     }
     target.completed = true
     await target.save()
-    await replyAndLog(ctx, '/done', `☑️ Completed: "${target.title}"`)
+    await replyAndLog(ctx, '/done', `☑️ Completed: "${target.title}"`, false, lang)
   })
 
   bot.command('note', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
     if (!isOwner(ctx)) {
-      await replyAndLog(ctx, '/note', 'This command is private. Feel free to chat with me normally!')
+      await replyAndLog(ctx, '/note', 'This command is private.', false, lang)
       return
     }
     const arg = getCommandArg(ctx)
     if (!arg) {
-      await replyAndLog(ctx, '/note', 'Usage: /note Hook idea for shoe store ad #ads')
+      await replyAndLog(ctx, '/note', 'Usage: /note Hook idea for shoe store ad #ads', false, lang)
       return
     }
     if (!isDbConnected()) {
-      await replyAndLog(ctx, '/note', 'MongoDB is not connected yet. Check MONGODB_URI in backend/.env.')
+      await replyAndLog(ctx, '/note', 'MongoDB is not connected yet.', false, lang)
       return
     }
     const { text, category } = parseTextAndCategory(arg, 'idea')
-    const note = await Note.create({
-      content: text,
-      category,
-      source: 'telegram',
-    })
+    const note = await Note.create({ content: text, category, source: 'telegram' })
     await replyAndLog(
       ctx,
       '/note',
       `🗒️ Note saved!\n"${note.content}"\nCategory: ${note.category.toUpperCase()}`,
+      false,
+      lang,
     )
   })
 
   bot.command('notes', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
     if (!isOwner(ctx)) {
-      await replyAndLog(ctx, '/notes', 'This command is private.')
+      await replyAndLog(ctx, '/notes', 'This command is private.', false, lang)
       return
     }
     if (!isDbConnected()) {
-      await replyAndLog(ctx, '/notes', 'MongoDB is not connected yet.')
+      await replyAndLog(ctx, '/notes', 'MongoDB is not connected yet.', false, lang)
       return
     }
     const notes = await Note.find().sort({ createdAt: -1 }).limit(5)
     if (notes.length === 0) {
-      await replyAndLog(ctx, '/notes', 'No notes saved yet. Add one with /note <text>.')
+      await replyAndLog(ctx, '/notes', 'No notes saved yet.', false, lang)
       return
     }
     const lines = notes.map((n, i) => `${i + 1}. [${n.category.toUpperCase()}] ${n.content}`)
-    await replyAndLog(ctx, '/notes', `🗒️ Latest Notes:\n\n${lines.join('\n\n')}`)
+    await replyAndLog(ctx, '/notes', `🗒️ Latest Notes:\n\n${lines.join('\n\n')}`, false, lang)
   })
 
-  // --- PUBLIC AI & MARKETING COMMANDS (Replies AS Marelign) ---
+  // --- PUBLIC AI & MARKETING COMMANDS ---
   bot.command('adidea', async (ctx) => {
     const topic = getCommandArg(ctx)
+    const { pref, lang } = await resolveLang(ctx, topic)
     if (!topic) {
-      await replyAndLog(ctx, '/adidea', 'Usage: /adidea online coffee delivery in Addis Ababa')
+      await replyAndLog(ctx, '/adidea', 'Usage: /adidea online coffee delivery in Addis Ababa', false, lang)
       return
     }
 
     if (isAiConfigured()) {
       const limit = checkRateLimit(`tg:${ctx.from?.id}`)
       if (!limit.allowed) {
-        await replyAndLog(ctx, '/adidea', getRateLimitMessage(topic, limit.retryAfterSeconds), false)
+        await replyAndLog(ctx, '/adidea', t(lang).rateLimit(limit.retryAfterSeconds), false, lang)
         return
       }
-      const prompt = `Someone asked for a Facebook Ad idea for "${topic}". Using only facts from my MongoDB data (never inventing prices, clients, or results), suggest a short framework and offer Contact me if they want a custom campaign.`
-      const result = await askAssistant(prompt, `Visitor name: ${getVisitorName(ctx)}`)
-      await replyAndLog(ctx, '/adidea', result.reply, result.usedAi)
+      const prompt = `Someone asked for a Facebook Ad idea for "${topic}". Using only facts from my MongoDB data (never inventing prices, clients, or results), suggest a short framework and offer to contact me for a custom campaign.`
+      const result = await askAssistant(prompt, `Visitor name: ${getVisitorName(ctx)}`, pref)
+      await replyAndLog(ctx, '/adidea', result.reply, result.usedAi, result.language || lang)
       return
     }
 
-    await replyAndLog(ctx, '/adidea', generateAdIdeaTemplate(topic), false)
+    await replyAndLog(ctx, '/adidea', generateAdIdeaTemplate(topic), false, lang)
   })
 
   bot.command('hooks', async (ctx) => {
     const topic = getCommandArg(ctx)
+    const { lang } = await resolveLang(ctx, topic)
     if (!topic) {
-      await replyAndLog(ctx, '/hooks', 'Usage: /hooks learning MERN stack as a beginner')
+      await replyAndLog(ctx, '/hooks', 'Usage: /hooks learning MERN stack as a beginner', false, lang)
       return
     }
-    await replyAndLog(ctx, '/hooks', generateSocialHookTemplates(topic), false)
+    await replyAndLog(ctx, '/hooks', generateSocialHookTemplates(topic), false, lang)
   })
 
   bot.command('ask', async (ctx) => {
     const question = getCommandArg(ctx)
+    const { pref, lang } = await resolveLang(ctx, question)
     if (!question) {
-      await replyAndLog(ctx, '/ask', 'Usage: /ask Do you build websites or run Facebook ads?')
+      await replyAndLog(ctx, '/ask', 'Usage: /ask Do you build websites or run Facebook ads?', false, lang)
       return
     }
     const limit = checkRateLimit(`tg:${ctx.from?.id}`)
     if (!limit.allowed) {
-      await replyAndLog(ctx, '/ask', getRateLimitMessage(question, limit.retryAfterSeconds), false)
+      await replyAndLog(ctx, '/ask', t(lang).rateLimit(limit.retryAfterSeconds), false, lang)
       return
     }
-    const result = await askAssistant(question, `Visitor name: ${getVisitorName(ctx)}`)
-    await replyAndLog(ctx, '/ask', result.reply, result.usedAi)
+    const result = await askAssistant(question, `Visitor name: ${getVisitorName(ctx)}`, pref)
+    await replyAndLog(ctx, '/ask', result.reply, result.usedAi, result.language || lang)
   })
 
+  // --- TEXT MESSAGES (Active Contact Form OR Multilingual Grounded AI) ---
   bot.on('text', async (ctx) => {
     const text = ctx.message.text.trim()
     const userId = String(ctx.from?.id || '')
+    const { pref, lang } = await resolveLang(ctx, text)
+    const strings = t(lang)
 
     if (text.startsWith('/')) {
       await clearContactSession(userId)
-      await replyAndLog(ctx, text.split(' ')[0], 'Unknown command. Send /help to see available commands.')
+      await replyAndLog(ctx, text.split(' ')[0], strings.unknownCmd, false, lang)
       return
     }
 
-    // Handle active "Contact me" step-by-step form (saved in MongoDB)
+    // Active "Contact me" 4-step form
     const session = await getContactSession(userId)
     if (session) {
-      const currentStep = CONTACT_STEPS[session.stepIndex]
+      const steps = getContactSteps(lang)
+      const currentStep = steps[session.stepIndex]
       session.data[currentStep.key] = text
       session.stepIndex += 1
 
-      if (session.stepIndex < CONTACT_STEPS.length) {
+      if (session.stepIndex < steps.length) {
         await saveContactSession(userId, session)
-        const nextQuestion = CONTACT_STEPS[session.stepIndex].question
+        const nextQuestion = steps[session.stepIndex].question
         await saveLog(ctx, 'contact_form', text, nextQuestion, false)
-        await ctx.reply(nextQuestion, getCancelKeyboard())
+        await ctx.reply(nextQuestion, getCancelKeyboard(lang))
         return
       }
 
-      // All 4 answers collected — clear session, save to MongoDB and notify owner
       await clearContactSession(userId)
       const { name, business, need, contact } = session.data
       const senderUsername = ctx.from?.username ? `@${ctx.from.username}` : ''
@@ -599,19 +611,23 @@ export async function startTelegramBot() {
         }
       }
 
+      const sl = strings.summaryLabels
       const summary = [
-        `• Name: ${name}`,
-        `• Business: ${business}`,
-        `• Need: ${need}`,
-        `• Contact: ${contact}`,
+        `• ${sl.name}: ${name}`,
+        `• ${sl.business}: ${business}`,
+        `• ${sl.need}: ${need}`,
+        `• ${sl.contact}: ${contact}`,
       ].join('\n')
 
       const ownerChatId = getOwnerChatId()
       if (ownerChatId) {
         const ownerNotice = [
-          `🔔 New Contact Request!`,
+          `🔔 New Contact Request! (${lang.toUpperCase()})`,
           ``,
-          summary,
+          `• Name: ${name}`,
+          `• Business: ${business}`,
+          `• Need: ${need}`,
+          `• Contact: ${contact}`,
           `• From Telegram: ${getVisitorName(ctx)}${senderUsername ? ` (${senderUsername})` : ''} [ID: ${userId}]`,
           `• Saved in MongoDB: ${savedToDb ? 'Yes ✅' : 'No ❌'}`,
         ].join('\n')
@@ -620,31 +636,22 @@ export async function startTelegramBot() {
         } catch (error) {
           console.error('[Bot] Failed to send contact request to OWNER_CHAT_ID:', error.message)
         }
-      } else {
-        console.warn('[Bot] OWNER_CHAT_ID (or ALLOWED_TELEGRAM_IDS) is not set in backend/.env — request was not forwarded to Telegram.')
       }
 
       const persona = await getPersona()
-      const confirmation = [
-        `✅ Thank you, ${name}! I received your request:`,
-        ``,
-        summary,
-        ``,
-        `I (${persona.displayName}) will review it and reach out to you soon!`,
-      ].join('\n')
-
-      await replyAndLog(ctx, 'contact_submitted', confirmation, false)
+      const confirmation = strings.contactConfirmed(name, summary, persona.displayName)
+      await replyAndLog(ctx, 'contact_submitted', confirmation, false, lang)
       return
     }
 
     const limit = checkRateLimit(`tg:${userId}`)
     if (!limit.allowed) {
-      await replyAndLog(ctx, 'rate_limited', getRateLimitMessage(text, limit.retryAfterSeconds), false)
+      await replyAndLog(ctx, 'rate_limited', strings.rateLimit(limit.retryAfterSeconds), false, lang)
       return
     }
 
-    const result = await askAssistant(text, `Visitor name: ${getVisitorName(ctx)}`)
-    await replyAndLog(ctx, 'chat', result.reply, result.usedAi)
+    const result = await askAssistant(text, `Visitor name: ${getVisitorName(ctx)}`, pref)
+    await replyAndLog(ctx, 'chat', result.reply, result.usedAi, result.language || lang)
   })
 
   bot.catch((error) => {
@@ -655,7 +662,6 @@ export async function startTelegramBot() {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       const me = await bot.telegram.getMe()
-      // Launch polling without blocking Express startup indefinitely
       bot.launch().catch((error) => {
         console.error('[Bot] Polling stopped:', error.message)
         botStatus = { running: false, username: me.username, message: error.message }
@@ -681,9 +687,6 @@ export async function startTelegramBot() {
       }
 
       console.error('[Bot] Failed to start Telegram bot:', error.message)
-      if (isNetworkReset) {
-        console.warn('[Bot] Tip: Your internet/ISP may be resetting connections to api.telegram.org. Try switching Wi-Fi/hotspot, disabling firewall temporarily, or turning on a VPN.')
-      }
       botStatus = {
         running: false,
         username: null,

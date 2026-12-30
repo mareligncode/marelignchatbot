@@ -2,19 +2,16 @@ import { isDbConnected } from '../config/db.js'
 import Profile from '../models/Profile.js'
 import Note from '../models/Note.js'
 import Faq from '../models/Faq.js'
+import { detectLanguage, t } from './i18n.js'
+
+export { detectLanguage }
 
 /**
  * Shared assistant brain used by both the Telegram bot and the Express API.
  * Personality: Speaks AS Marelign (first-person) using ONLY data stored in MongoDB.
- * Language: Replies strictly in the user's language (Amharic or English).
+ * Language: Replies strictly in the user's language (English, Amharic, or Afaan Oromo).
  * Grounding: Never invents prices, clients, or results. If unsure, offers "Contact me".
  */
-
-export function detectLanguage(text) {
-  const sample = String(text || '')
-  // Ethiopic Unicode block (used for Amharic)
-  return /[\u1200-\u137F]/.test(sample) ? 'am' : 'en'
-}
 
 export function getDefaultPersona() {
   const name = process.env.OWNER_NAME || 'Marelign'
@@ -286,8 +283,20 @@ function buildStrictSystemPrompt(kb, lang) {
   const ownerName = p.displayName || process.env.OWNER_NAME || 'Marelign'
   const languageRule =
     lang === 'am'
-      ? 'LANGUAGE RULE: The user wrote in Amharic. Reply strictly in natural, polite Amharic (አማርኛ).'
-      : 'LANGUAGE RULE: The user wrote in English. Reply strictly in clear, polite English.'
+      ? 'LANGUAGE RULE: Reply strictly in natural, polite Amharic (አማርኛ). Translate facts faithfully from the MONGODB DATA if needed without adding any new facts.'
+      : lang === 'om'
+        ? 'LANGUAGE RULE: Reply strictly in natural, polite Afaan Oromoo (Qubee Latin script). Translate facts faithfully from the MONGODB DATA if needed without adding any new facts.'
+        : 'LANGUAGE RULE: Reply strictly in clear, polite English.'
+
+  const firstPersonRule =
+    lang === 'am'
+      ? 'Always speak in the FIRST PERSON ("እኔ", "የእኔ").'
+      : lang === 'om'
+        ? 'Always speak in the FIRST PERSON ("ani", "koo", "keessan").'
+        : 'Always speak in the FIRST PERSON ("I", "me", "my").'
+
+  const contactButtonName =
+    lang === 'am' ? 'አግኙኝ' : lang === 'om' ? 'Na qunnamaa' : 'Contact me'
 
   const faqsBlock =
     kb.faqs && kb.faqs.length > 0
@@ -305,14 +314,14 @@ function buildStrictSystemPrompt(kb, lang) {
 
   return [
     `You ARE ${ownerName}. A visitor is chatting with you on your personal Telegram bot or website.`,
-    `Always speak in the FIRST PERSON ("I", "me", "my" in English; "እኔ", "የእኔ" in Amharic).`,
+    firstPersonRule,
     `NEVER greet the visitor as "${ownerName}" and NEVER say "I am ${ownerName}'s assistant".`,
     languageRule,
     ``,
     `=== STRICT ACCURACY RULES (DO NOT BREAK) ===`,
     `1. Answer ONLY using facts explicitly written in the MONGODB DATA section below.`,
     `2. NEVER invent, guess, or assume ANY prices, discounts, client names, companies, testimonials, follower counts, ad ROI/ROAS, revenue, statistics, results, or delivery timelines.`,
-    `3. If the user asks about something NOT explicitly in the MONGODB DATA below, or if you are even slightly unsure, DO NOT guess — politely say you don't have that exact detail right now and invite them to tap "Contact me" (or send /contact).`,
+    `3. If the user asks about something NOT explicitly in the MONGODB DATA below, or if you are even slightly unsure, DO NOT guess — politely say you don't have that exact detail right now and invite them to tap "${contactButtonName}" (or send /contact).`,
     `4. Keep answers concise, warm, and direct (usually 2–5 sentences).`,
     ``,
     `=== MONGODB DATA (YOUR ONLY SOURCE OF TRUTH) ===`,
@@ -339,21 +348,9 @@ function buildStrictSystemPrompt(kb, lang) {
 }
 
 function getUnsureOrErrorReply(lang, reason = 'unsure', ownerName = 'Marelign') {
-  if (lang === 'am') {
-    if (reason === 'rate_limit') {
-      return 'በአንድ ጊዜ ብዙ መልዕክቶች ተልከዋል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ ወይም ቀጥታ ለመገናኘት «Contact me» የሚለውን ቁልፍ ይጫኑ።'
-    }
-    if (reason === 'error') {
-      return `ይቅርታ፣ አሁን መልስ ለማዘጋጀት ጊዜያዊ ችግር አጋጥሞኛል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ ወይም «Contact me» የሚለውን ቁልፍ ይጫኑ እና እኔ (${ownerName}) በግሌ እመልስልዎታለሁ።`
-    }
-    return `ስለዚህ ጉዳይ በመረጃ ቋቴ ውስጥ የተረጋገጠ ዝርዝር መረጃ ስለሌለኝ መገመት አልፈልግም። እባክዎ «Contact me» የሚለውን ቁልፍ ይጫኑ እና እኔ (${ownerName}) በግሌ እመልስልዎታለሁ!`
-  }
-
-  if (reason === 'error') {
-    return `Sorry, I'm having a temporary issue generating a reply right now. Please try again in a moment, or tap "Contact me" to send your request directly to me (${ownerName}).`
-  }
-
-  return `I don't have that exact detail in my info right now, and I never want to guess. Please tap "Contact me" (or send /contact) and I (${ownerName}) will get back to you personally!`
+  const strings = t(lang)
+  if (reason === 'error') return strings.apiError(ownerName)
+  return strings.unsure(ownerName)
 }
 
 async function callGeminiApi(prompt, systemPrompt, contextText) {
@@ -461,17 +458,14 @@ async function callOpenAiApi(prompt, systemPrompt, contextText) {
  * Replies in Amharic or English to match the user, never invents facts,
  * offers "Contact me" when unsure or on API error.
  */
-export async function askAssistant(prompt, contextText = '') {
+export async function askAssistant(prompt, contextText = '', preferredLang = 'auto') {
   const trimmed = String(prompt || '').trim()
-  const lang = detectLanguage(trimmed)
+  const lang = detectLanguage(trimmed, preferredLang)
   const fallbackName = process.env.OWNER_NAME || 'Marelign'
 
   if (!trimmed) {
     return {
-      reply:
-        lang === 'am'
-          ? `ሰላም! እኔ ${fallbackName} ነኝ። ጥያቄዎን ይላኩልኝ ወይም «Contact me» የሚለውን ቁልፍ ይጫኑ።`
-          : `Selam! I'm ${fallbackName}. Send me a question or tap "Contact me".`,
+      reply: t(lang).unsure(fallbackName),
       usedAi: false,
       provider: getAiProviderName(),
       language: lang,
