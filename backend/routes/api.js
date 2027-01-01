@@ -7,15 +7,25 @@ import MessageLog from '../models/MessageLog.js'
 import Profile from '../models/Profile.js'
 import ContactRequest, { REQUEST_STATUSES } from '../models/ContactRequest.js'
 import Faq from '../models/Faq.js'
-import { getBotStatus, sendTelegramDirectMessage } from '../bot/telegramBot.js'
+import AdminUser, { ADMIN_ROLES } from '../models/AdminUser.js'
+import Subscriber from '../models/Subscriber.js'
 import {
+  broadcastTelegramMessage,
+  getBotStatus,
+  sendTelegramDirectMessage,
+} from '../bot/telegramBot.js'
+import {
+  authenticateAdmin,
   checkLoginRateLimit,
   clearLoginRateLimit,
   createSessionToken,
+  hashPassword,
   isAdminAuthConfigured,
   requireAuth,
-  verifyAdminCredentials,
+  requireRole,
+  revokeSessionToken,
 } from '../services/authService.js'
+import { getBotSettings, updateBotSettings } from '../services/settingsService.js'
 import {
   askAssistant,
   detectLanguage,
@@ -28,11 +38,8 @@ import {
   isAiConfigured,
   parseTextAndCategory,
 } from '../services/assistantService.js'
-import { checkRateLimit } from '../services/rateLimiter.js'
+import { checkPersistentRateLimit } from '../services/rateLimiter.js'
 import {
-  getMaxVoiceSeconds,
-  isVoiceEnabled,
-  isVoiceReplyEnabled,
   synthesizeVoiceAudio,
   transcribeAndDetectAudio,
 } from '../services/voiceService.js'
@@ -53,7 +60,8 @@ function isValidId(id) {
 }
 
 // Health & system status (public, safe summary only)
-router.get('/health', (req, res) => {
+router.get('/health', async (req, res) => {
+  const settings = await getBotSettings()
   res.json({
     ok: true,
     database: isDbConnected(),
@@ -63,10 +71,11 @@ router.get('/health', (req, res) => {
       provider: getAiProviderName(),
     },
     voice: {
-      enabled: isVoiceEnabled(),
-      repliesEnabled: isVoiceReplyEnabled(),
-      maxSeconds: getMaxVoiceSeconds(),
+      enabled: settings.voiceEnabled,
+      repliesEnabled: settings.voiceRepliesEnabled,
+      maxSeconds: settings.maxVoiceSeconds,
     },
+    maintenanceMode: settings.maintenanceMode,
     authConfigured: isAdminAuthConfigured(),
     profile: getOwnerProfile(),
     localTime: getCurrentLocalTime(),
@@ -74,8 +83,8 @@ router.get('/health', (req, res) => {
 })
 
 // --- ADMIN AUTH (Public login endpoint) ---
-router.post('/auth/login', (req, res) => {
-  if (!isAdminAuthConfigured()) {
+router.post('/auth/login', async (req, res) => {
+  if (!isAdminAuthConfigured() && !isDbConnected()) {
     return res.status(503).json({
       error:
         'Admin login is not configured yet. Set ADMIN_PASSWORD (at least 6 characters) and ADMIN_TOKEN_SECRET in backend/.env, then restart the backend.',
@@ -92,15 +101,16 @@ router.post('/auth/login', (req, res) => {
   const username = String(req.body?.username || '').trim()
   const password = String(req.body?.password || '')
 
-  if (!verifyAdminCredentials(username, password)) {
+  const account = await authenticateAdmin(username, password)
+  if (!account) {
     return res.status(401).json({ error: 'Invalid username or password.' })
   }
 
   clearLoginRateLimit(req.ip)
-  const token = createSessionToken(username)
+  const token = createSessionToken(account.username, account.role)
   return res.json({
     token,
-    user: { username },
+    user: { username: account.username, role: account.role },
   })
 })
 
@@ -109,6 +119,148 @@ router.use(requireAuth)
 
 router.get('/auth/me', (req, res) => {
   res.json({ user: req.admin })
+})
+
+router.post('/auth/logout', (req, res) => {
+  revokeSessionToken(req.token)
+  res.json({ ok: true })
+})
+
+// --- PHASE 5: ADVANCED ANALYTICS ---
+router.get('/analytics', requireDb, async (req, res) => {
+  const [
+    totalSubscribers,
+    optedInSubscribers,
+    subByLang,
+    voiceCount,
+    textCount,
+    feedbackUp,
+    feedbackDown,
+    unansweredCount,
+    aiLogsCount,
+    funnelRows,
+  ] = await Promise.all([
+    Subscriber.countDocuments(),
+    Subscriber.countDocuments({ optedIn: true }),
+    Subscriber.aggregate([{ $group: { _id: '$language', count: { $sum: 1 } } }]),
+    MessageLog.countDocuments({ isVoice: true }),
+    MessageLog.countDocuments({ isVoice: { $ne: true }, command: { $in: ['chat', '/ask'] } }),
+    MessageLog.countDocuments({ feedback: 'up' }),
+    MessageLog.countDocuments({ feedback: 'down' }),
+    MessageLog.countDocuments({ isUnanswered: true }),
+    MessageLog.countDocuments({ usedAi: true }),
+    ContactRequest.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
+  ])
+
+  const languages = { en: 0, am: 0, om: 0, auto: 0 }
+  for (const row of subByLang) {
+    if (languages[row._id] !== undefined) languages[row._id] = row.count
+  }
+
+  const funnel = { new: 0, contacted: 0, proposal: 0, won: 0, closed: 0 }
+  for (const row of funnelRows) {
+    if (funnel[row._id] !== undefined) funnel[row._id] = row.count
+  }
+
+  res.json({
+    subscribers: { total: totalSubscribers, optedIn: optedInSubscribers, languages },
+    messages: { voice: voiceCount, text: textCount, aiReplies: aiLogsCount, unanswered: unansweredCount },
+    feedback: { up: feedbackUp, down: feedbackDown },
+    funnel,
+  })
+})
+
+// --- PHASE 5: BOT SETTINGS (Owner-only edit) ---
+router.get('/settings', async (req, res) => {
+  res.json(await getBotSettings())
+})
+
+router.put('/settings', requireDb, requireRole('owner'), async (req, res) => {
+  const updated = await updateBotSettings(req.body || {})
+  res.json(updated)
+})
+
+// --- PHASE 5: TEAM ACCOUNTS & RBAC (Owner-only) ---
+router.get('/team', requireDb, requireRole('owner'), async (req, res) => {
+  const users = await AdminUser.find({}, { passwordHash: 0 }).sort({ createdAt: 1 }).lean()
+  res.json(users)
+})
+
+router.post('/team', requireDb, requireRole('owner'), async (req, res) => {
+  const username = String(req.body?.username || '').trim().toLowerCase()
+  const password = String(req.body?.password || '')
+  const role = ADMIN_ROLES.includes(req.body?.role) ? req.body.role : 'agent'
+
+  if (!username || username.length < 3) {
+    return res.status(400).json({ error: 'Username must be at least 3 characters.' })
+  }
+  if (!password || password.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters.' })
+  }
+
+  const existing = await AdminUser.findOne({ username })
+  if (existing) {
+    return res.status(409).json({ error: 'Username already exists.' })
+  }
+
+  const created = await AdminUser.create({
+    username,
+    passwordHash: hashPassword(password),
+    role,
+    active: true,
+  })
+  return res.status(201).json({
+    _id: created._id,
+    username: created.username,
+    role: created.role,
+    active: created.active,
+    createdAt: created.createdAt,
+  })
+})
+
+router.delete('/team/:id', requireDb, requireRole('owner'), async (req, res) => {
+  if (!isValidId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid user ID.' })
+  }
+  const target = await AdminUser.findById(req.params.id)
+  if (!target) return res.status(404).json({ error: 'User not found.' })
+  if (target.username === req.admin?.username) {
+    return res.status(400).json({ error: 'You cannot delete your own logged-in account.' })
+  }
+  await AdminUser.findByIdAndDelete(req.params.id)
+  return res.json({ deleted: true, id: req.params.id })
+})
+
+// --- PHASE 5: SUBSCRIBERS & BROADCASTS (Owner-only) ---
+router.get('/subscribers', requireDb, requireRole('owner'), async (req, res) => {
+  const [total, optedIn, recent] = await Promise.all([
+    Subscriber.countDocuments(),
+    Subscriber.countDocuments({ optedIn: true }),
+    Subscriber.find().sort({ lastSeenAt: -1 }).limit(30).lean(),
+  ])
+  res.json({ total, optedIn, recent })
+})
+
+router.post('/broadcast', requireDb, requireRole('owner'), async (req, res) => {
+  const text = String(req.body?.message || '').trim()
+  const language = String(req.body?.language || 'all')
+  if (!text) {
+    return res.status(400).json({ error: 'Broadcast message cannot be empty.' })
+  }
+  try {
+    const result = await broadcastTelegramMessage(text, language)
+    await MessageLog.create({
+      username: req.admin?.username || 'owner',
+      command: 'broadcast',
+      userMessage: `[Broadcast -> ${language.toUpperCase()}]`,
+      botReply: text.slice(0, 4000),
+      usedAi: false,
+      channel: 'dashboard',
+    })
+    return res.json(result)
+  } catch (error) {
+    return res.status(502).json({ error: error.message })
+  }
 })
 
 // Dashboard summary stats
@@ -379,7 +531,7 @@ router.post('/requests/:id/reply', requireDb, async (req, res) => {
   return res.json(request)
 })
 
-router.delete('/requests/:id', requireDb, async (req, res) => {
+router.delete('/requests/:id', requireDb, requireRole('owner'), async (req, res) => {
   if (!isValidId(req.params.id)) {
     return res.status(400).json({ error: 'Invalid request ID.' })
   }
@@ -553,7 +705,7 @@ router.post('/assistant/ask', async (req, res) => {
     return res.status(400).json({ error: 'Please type a message.' })
   }
 
-  const limit = checkRateLimit(`web:${req.ip || 'local'}`)
+  const limit = await checkPersistentRateLimit(`web:${req.ip || 'local'}`)
   if (!limit.allowed) {
     const lang = detectLanguage(prompt)
     return res.status(429).json({
@@ -585,14 +737,15 @@ router.post('/assistant/ask', async (req, res) => {
 
 // Voice Assistant test endpoint for Dashboard AI Lab
 router.post('/assistant/voice', async (req, res) => {
-  if (!isVoiceEnabled()) {
-    return res.status(503).json({ error: 'Voice feature is disabled in backend/.env.' })
+  const settings = await getBotSettings()
+  if (!settings.voiceEnabled) {
+    return res.status(503).json({ error: 'Voice feature is disabled in Settings.' })
   }
   if (!process.env.GEMINI_API_KEY?.trim()) {
     return res.status(503).json({ error: 'GEMINI_API_KEY is required for voice processing.' })
   }
 
-  const limit = checkRateLimit(`web_voice:${req.ip || 'local'}`)
+  const limit = await checkPersistentRateLimit(`web_voice:${req.ip || 'local'}`)
   if (!limit.allowed) {
     return res.status(429).json({
       error: `Too many voice messages. Please wait ${limit.retryAfterSeconds} seconds.`,
@@ -635,7 +788,7 @@ router.post('/assistant/voice', async (req, res) => {
 
     let replyAudioBase64 = null
     let replyAudioMimeType = null
-    if (isVoiceReplyEnabled()) {
+    if (settings.voiceRepliesEnabled) {
       const tts = await synthesizeVoiceAudio(aiResult.reply, aiResult.language || stt.language)
       if (tts?.buffer) {
         replyAudioBase64 = tts.buffer.toString('base64')

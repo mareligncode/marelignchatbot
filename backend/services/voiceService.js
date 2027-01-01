@@ -194,8 +194,8 @@ export function wrapPcmAsWav(pcmBuffer, sampleRate = 24000, channels = 1, bitsPe
  * Attempts optional Text-to-Speech using Gemini TTS API.
  * Returns { buffer, mimeType, filename } or null on fallback (never throws).
  */
-export async function synthesizeVoiceAudio(text, lang = 'en') {
-  if (!isVoiceReplyEnabled()) return null
+export async function synthesizeVoiceAudio(text, lang = 'en', bypassEnvFlag = true) {
+  if (!bypassEnvFlag && !isVoiceReplyEnabled()) return null
   const apiKey = process.env.GEMINI_API_KEY?.trim()
   if (!apiKey) return null
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, getStoredToken, setStoredToken } from './api'
 import { ActivityBarChart, RequestsDonutChart } from './components/Charts'
+import { SettingsPanel, TeamBroadcastPanel } from './components/CompanyPanels'
 import {
   IconActivity,
   IconBriefcase,
@@ -62,8 +63,10 @@ const PAGE_META = {
   faqs: { title: 'FAQs Knowledge Base', sub: 'Exact answers Gemini AI uses for visitors' },
   tasks: { title: 'Tasks Manager', sub: 'Private work tracker synced with /task' },
   notes: { title: 'Notes & Ad Vault', sub: 'Ideas, prompts, and public owner facts' },
-  assistant: { title: 'AI Lab & Ad Studio', sub: 'Test Amharic/English replies & generate ad copy' },
+  assistant: { title: 'AI Lab & Ad Studio', sub: 'Test Amharic/English/Oromo replies & voice' },
   logs: { title: 'Bot Activity Logs', sub: 'Searchable history of Telegram & AI replies' },
+  settings: { title: 'Company Bot Settings', sub: 'Live language, voice, rate limits & maintenance' },
+  team: { title: 'Team & Broadcasts', sub: 'Manage RBAC accounts & opt-in announcements' },
 }
 
 const TELEGRAM_COMMANDS = [
@@ -170,6 +173,21 @@ export default function App() {
   const [logs, setLogs] = useState([])
   const [requests, setRequests] = useState([])
   const [faqs, setFaqs] = useState([])
+  const [analytics, setAnalytics] = useState(null)
+  const [settings, setSettings] = useState({
+    defaultLanguage: 'auto',
+    voiceEnabled: true,
+    voiceRepliesEnabled: true,
+    maxVoiceSeconds: 45,
+    rateLimitMax: 8,
+    rateLimitWindowSeconds: 60,
+    workingHours: 'Mon–Sat, 8:30 AM – 6:30 PM EAT (Ethiopia)',
+    maintenanceMode: false,
+    maintenanceMessage: '',
+  })
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const [team, setTeam] = useState([])
+  const [subscribers, setSubscribers] = useState({ total: 0, optedIn: 0, recent: [] })
   const [apiError, setApiError] = useState('')
   const [toast, setToast] = useState('')
 
@@ -253,6 +271,10 @@ export default function App() {
   }, [])
 
   const handleLogout = useCallback((message = '') => {
+    const token = getStoredToken()
+    if (token && !message) {
+      api.logout().catch(() => {})
+    }
     setStoredToken('')
     setUser(null)
     setLoginPassword('')
@@ -322,18 +344,43 @@ export default function App() {
     let noteData = []
     let reqData = []
     let faqData = []
+    let analyticsData = null
+    let settingsData = null
+    let teamData = []
+    let subData = { total: 0, optedIn: 0, recent: [] }
 
     if (healthData.database) {
-      ;[taskData, noteData, reqData, faqData] = await Promise.all([
+      ;[taskData, noteData, reqData, faqData, analyticsData, settingsData] = await Promise.all([
         api.getTasks({ category: taskFilterCat, status: taskFilterStatus }),
         api.getNotes(noteFilterCat, noteSearch),
         api.getRequests('all'),
         api.getFaqs(),
+        api.getAnalytics().catch(() => null),
+        api.getSettings().catch(() => null),
       ])
+      if (user?.role === 'owner') {
+        ;[teamData, subData] = await Promise.all([
+          api.getTeam().catch(() => []),
+          api.getSubscribers().catch(() => ({ total: 0, optedIn: 0, recent: [] })),
+        ])
+      }
     }
 
-    return { healthData, statsData, logsData, profileData, taskData, noteData, reqData, faqData }
-  }, [noteFilterCat, noteSearch, taskFilterCat, taskFilterStatus])
+    return {
+      healthData,
+      statsData,
+      logsData,
+      profileData,
+      taskData,
+      noteData,
+      reqData,
+      faqData,
+      analyticsData,
+      settingsData,
+      teamData,
+      subData,
+    }
+  }, [noteFilterCat, noteSearch, taskFilterCat, taskFilterStatus, user?.role])
 
   const refreshAll = useCallback(async () => {
     if (!user) return
@@ -349,6 +396,10 @@ export default function App() {
       setNotes(data.noteData)
       setRequests(data.reqData)
       setFaqs(data.faqData)
+      if (data.analyticsData) setAnalytics(data.analyticsData)
+      if (data.settingsData) setSettings(data.settingsData)
+      setTeam(data.teamData)
+      setSubscribers(data.subData)
     } catch (err) {
       handleApiFailure(err)
     } finally {
@@ -372,6 +423,10 @@ export default function App() {
         setNotes(data.noteData)
         setRequests(data.reqData)
         setFaqs(data.faqData)
+        if (data.analyticsData) setAnalytics(data.analyticsData)
+        if (data.settingsData) setSettings(data.settingsData)
+        setTeam(data.teamData)
+        setSubscribers(data.subData)
       } catch (err) {
         if (!active) return
         handleApiFailure(err)
@@ -596,6 +651,54 @@ export default function App() {
     setFaqAnswer('')
     navigateTo('faqs')
     showToast('Question loaded in FAQ form — write your exact answer!')
+  }
+
+  async function handleSaveSettings() {
+    setSettingsSaving(true)
+    try {
+      const updated = await api.updateSettings(settings)
+      setSettings(updated)
+      setHealth(await api.getHealth())
+      showToast('Bot settings saved & live!')
+    } catch (err) {
+      handleApiFailure(err)
+    } finally {
+      setSettingsSaving(false)
+    }
+  }
+
+  async function handleAddTeamUser(payload) {
+    try {
+      await api.createTeamUser(payload)
+      setTeam(await api.getTeam())
+      showToast(`Added ${payload.username} (${payload.role})`)
+      return true
+    } catch (err) {
+      handleApiFailure(err)
+      return false
+    }
+  }
+
+  async function handleDeleteTeamUser(id) {
+    try {
+      await api.deleteTeamUser(id)
+      setTeam(await api.getTeam())
+      showToast('Team account removed')
+    } catch (err) {
+      handleApiFailure(err)
+    }
+  }
+
+  async function handleSendBroadcast(payload) {
+    try {
+      const result = await api.sendBroadcast(payload)
+      setLogs(await api.getLogs(50))
+      showToast(`Broadcast sent to ${result.sent}/${result.total} subscribers!`)
+      return result
+    } catch (err) {
+      handleApiFailure(err)
+      return null
+    }
   }
 
   async function handleAddFaq(e) {
@@ -1117,6 +1220,27 @@ export default function App() {
             Bot Logs
             <span className="nav-badge">{stats.totalLogs}</span>
           </button>
+
+          <div className="nav-group-label">Company Admin</div>
+          <button
+            type="button"
+            className={`nav-item ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => navigateTo('settings')}
+          >
+            <IconEdit />
+            Settings
+          </button>
+          {user?.role === 'owner' && (
+            <button
+              type="button"
+              className={`nav-item ${activeTab === 'team' ? 'active' : ''}`}
+              onClick={() => navigateTo('team')}
+            >
+              <IconSend />
+              Team &amp; Broadcast
+              <span className="nav-badge">{subscribers.optedIn || 0}</span>
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-footer">
@@ -1153,7 +1277,7 @@ export default function App() {
 
           <button type="button" className="btn btn-danger btn-full btn-sm" onClick={() => handleLogout()}>
             <IconLogout className="icon-sm" />
-            Logout ({user.username})
+            Logout ({user.username} · {(user.role || 'owner').toUpperCase()})
           </button>
         </div>
       </aside>
@@ -1388,6 +1512,55 @@ export default function App() {
                   </div>
                 </section>
               </div>
+
+              {analytics && (
+                <section className="card">
+                  <div className="card-header">
+                    <div>
+                      <h2>Company Bot Analytics</h2>
+                      <p className="card-sub">
+                        Languages, voice adoption, AI satisfaction &amp; subscriber reach
+                      </p>
+                    </div>
+                  </div>
+                  <div className="kpi-grid" style={{ marginBottom: 0 }}>
+                    <div className="item-card">
+                      <div className="kpi-label">Opted-in Subscribers</div>
+                      <div className="kpi-value" style={{ fontSize: '1.6rem', marginTop: 4 }}>
+                        {analytics.subscribers.optedIn}
+                      </div>
+                      <div className="kpi-foot">
+                        EN: {analytics.subscribers.languages.en} · AM:{' '}
+                        {analytics.subscribers.languages.am} · OM:{' '}
+                        {analytics.subscribers.languages.om}
+                      </div>
+                    </div>
+                    <div className="item-card">
+                      <div className="kpi-label">Voice vs Text Chats</div>
+                      <div className="kpi-value" style={{ fontSize: '1.6rem', marginTop: 4 }}>
+                        {analytics.messages.voice} / {analytics.messages.text}
+                      </div>
+                      <div className="kpi-foot">
+                        <strong>{analytics.messages.aiReplies}</strong> AI-powered replies
+                      </div>
+                    </div>
+                    <div className="item-card">
+                      <div className="kpi-label">Visitor Feedback</div>
+                      <div className="kpi-value" style={{ fontSize: '1.6rem', marginTop: 4 }}>
+                        👍 {analytics.feedback.up} · 👎 {analytics.feedback.down}
+                      </div>
+                      <div className="kpi-foot">Rated via Telegram inline buttons</div>
+                    </div>
+                    <div className="item-card">
+                      <div className="kpi-label">Unanswered Questions</div>
+                      <div className="kpi-value" style={{ fontSize: '1.6rem', marginTop: 4 }}>
+                        {analytics.messages.unanswered}
+                      </div>
+                      <div className="kpi-foot">Turn them into FAQs from Bot Logs</div>
+                    </div>
+                  </div>
+                </section>
+              )}
             </>
           )}
 
@@ -2632,6 +2805,30 @@ export default function App() {
                 </div>
               )}
             </section>
+          )}
+          {/* ========= SETTINGS (PHASE 5) ========= */}
+          {activeTab === 'settings' && (
+            <SettingsPanel
+              settings={settings}
+              setSettings={setSettings}
+              onSave={handleSaveSettings}
+              saving={settingsSaving}
+              canEdit={user?.role === 'owner'}
+              dbOnline={Boolean(health?.database)}
+            />
+          )}
+
+          {/* ========= TEAM & BROADCASTS (PHASE 5, OWNER ONLY) ========= */}
+          {activeTab === 'team' && user?.role === 'owner' && (
+            <TeamBroadcastPanel
+              currentUsername={user.username}
+              team={team}
+              subscribers={subscribers}
+              onAddUser={handleAddTeamUser}
+              onDeleteUser={handleDeleteTeamUser}
+              onBroadcast={handleSendBroadcast}
+              dbOnline={Boolean(health?.database)}
+            />
           )}
         </main>
       </div>

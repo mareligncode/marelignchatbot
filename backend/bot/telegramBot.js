@@ -7,6 +7,8 @@ import MessageLog from '../models/MessageLog.js'
 import ContactRequest from '../models/ContactRequest.js'
 import ContactSession from '../models/ContactSession.js'
 import UserPreference from '../models/UserPreference.js'
+import Subscriber from '../models/Subscriber.js'
+import { getBotSettings } from '../services/settingsService.js'
 import {
   askAssistant,
   detectLanguage,
@@ -26,18 +28,15 @@ import {
   getMainMenuRows,
   t,
 } from '../services/i18n.js'
-import { checkRateLimit } from '../services/rateLimiter.js'
+import { checkPersistentRateLimit } from '../services/rateLimiter.js'
 import {
   downloadTelegramVoice,
-  getMaxVoiceSeconds,
-  isVoiceEnabled,
-  isVoiceReplyEnabled,
   synthesizeVoiceAudio,
   transcribeAndDetectAudio,
 } from '../services/voiceService.js'
 
 let botInstance = null
-let botStatus = { running: false, username: null, message: 'Not started' }
+let botStatus = { running: false, username: null, mode: 'stopped', message: 'Not started' }
 
 export function getBotStatus() {
   return botStatus
@@ -56,6 +55,79 @@ export async function sendTelegramDirectMessage(chatId, text) {
     throw new Error('Client Telegram chat ID is missing.')
   }
   return botInstance.telegram.sendMessage(cleanId, String(text || '').slice(0, 4000))
+}
+
+/**
+ * Broadcasts an announcement ONLY to opted-in Telegram subscribers.
+ */
+export async function broadcastTelegramMessage(text, filterLang = 'all') {
+  if (!botInstance) {
+    throw new Error('Telegram bot is not currently running.')
+  }
+  if (!isDbConnected()) {
+    throw new Error('MongoDB is required for broadcasts.')
+  }
+  const query = { optedIn: true }
+  if (['en', 'am', 'om'].includes(filterLang)) {
+    query.language = filterLang
+  }
+  const subscribers = await Subscriber.find(query).lean()
+  let sent = 0
+  let failed = 0
+  const message = String(text || '').trim().slice(0, 3900)
+
+  for (const sub of subscribers) {
+    try {
+      await botInstance.telegram.sendMessage(sub.telegramUserId, message)
+      sent += 1
+    } catch (error) {
+      failed += 1
+      // Auto opt-out users who blocked the bot
+      if (String(error.message || '').includes('403')) {
+        await Subscriber.updateOne({ _id: sub._id }, { $set: { optedIn: false } }).catch(() => {})
+      }
+    }
+    // Small pause respects Telegram flood limits (~30 msg/sec max)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+  }
+
+  return { total: subscribers.length, sent, failed }
+}
+
+/**
+ * Feeds an incoming HTTPS webhook update straight into Telegraf (Phase 6).
+ */
+export async function handleTelegramWebhookUpdate(req, res) {
+  if (!botInstance) {
+    return res.status(503).json({ ok: false, error: 'Bot is not initialized.' })
+  }
+  try {
+    await botInstance.handleUpdate(req.body, res)
+    if (!res.headersSent) res.json({ ok: true })
+  } catch (error) {
+    console.error('[Webhook] Failed to process update:', error.message)
+    if (!res.headersSent) res.status(500).json({ ok: false })
+  }
+}
+
+async function trackSubscriber(ctx, language = null) {
+  if (!isDbConnected() || !ctx.from?.id) return
+  const userId = String(ctx.from.id)
+  const update = {
+    firstName: String(ctx.from.first_name || '').slice(0, 100),
+    username: String(ctx.from.username || '').slice(0, 100),
+    lastSeenAt: new Date(),
+  }
+  if (language) update.language = language
+  try {
+    await Subscriber.findOneAndUpdate(
+      { telegramUserId: userId },
+      { $set: update, $setOnInsert: { optedIn: true } },
+      { upsert: true },
+    )
+  } catch {
+    // Non-blocking analytics/subscriber tracking
+  }
 }
 
 function getAllowedOwnerIds() {
@@ -148,7 +220,9 @@ async function setUserLangPref(userId, language) {
 
 async function resolveLang(ctx, sampleText = '') {
   const userId = String(ctx.from?.id || '')
-  const pref = await getUserLangPref(userId)
+  const savedPref = await getUserLangPref(userId)
+  const settings = await getBotSettings()
+  const pref = savedPref === 'auto' ? settings.defaultLanguage || 'auto' : savedPref
   const resolved = detectLanguage(sampleText || ctx.message?.text || '', pref)
   return { pref, lang: resolved }
 }
@@ -322,6 +396,46 @@ export async function startTelegramBot() {
     },
   })
 
+  // Phase 5: Subscriber tracking + live Maintenance Mode middleware
+  bot.use(async (ctx, next) => {
+    if (ctx.from?.id) {
+      trackSubscriber(ctx)
+    }
+    const settings = await getBotSettings()
+    if (settings.maintenanceMode && !isOwner(ctx)) {
+      if (ctx.message || ctx.callbackQuery) {
+        if (ctx.callbackQuery) await ctx.answerCbQuery('Maintenance mode').catch(() => {})
+        await ctx.reply(settings.maintenanceMessage || 'Briefly updating — please check back soon!')
+      }
+      return
+    }
+    return next()
+  })
+
+  // Broadcast opt-in / opt-out commands
+  bot.command('subscribe', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
+    if (isDbConnected() && ctx.from?.id) {
+      await Subscriber.findOneAndUpdate(
+        { telegramUserId: String(ctx.from.id) },
+        { $set: { optedIn: true, lastSeenAt: new Date() } },
+        { upsert: true },
+      )
+    }
+    await replyAndLog(ctx, '/subscribe', '✅ You are subscribed to updates & announcements. Send /unsubscribe anytime to stop.', false, lang)
+  })
+
+  bot.command('unsubscribe', async (ctx) => {
+    const { lang } = await resolveLang(ctx, '')
+    if (isDbConnected() && ctx.from?.id) {
+      await Subscriber.updateOne(
+        { telegramUserId: String(ctx.from.id) },
+        { $set: { optedIn: false } },
+      )
+    }
+    await replyAndLog(ctx, '/unsubscribe', '🔕 You have unsubscribed from announcements. Send /subscribe anytime to rejoin.', false, lang)
+  })
+
   bot.start(async (ctx) => {
     const { lang } = await resolveLang(ctx, '')
     const persona = await getPersona(lang)
@@ -362,6 +476,7 @@ export async function startTelegramBot() {
   async function applyLanguageChoice(ctx, newPref) {
     const userId = String(ctx.from?.id || '')
     await setUserLangPref(userId, newPref)
+    await trackSubscriber(ctx, newPref)
     const menuLang = newPref === 'auto' ? 'en' : newPref
     const msg = t(menuLang).langUpdated(getLanguageLabel(newPref))
     await replyAndLog(ctx, '/lang', msg, false, menuLang)
@@ -610,13 +725,13 @@ export async function startTelegramBot() {
     }
 
     if (isAiConfigured()) {
-      const limit = checkRateLimit(`tg:${ctx.from?.id}`)
+      const limit = await checkPersistentRateLimit(`tg:${ctx.from?.id}`)
       if (!limit.allowed) {
         await replyAndLog(ctx, '/adidea', t(lang).rateLimit(limit.retryAfterSeconds), false, lang)
         return
       }
       const prompt = `Someone asked for a Facebook Ad idea for "${topic}". Using only facts from my MongoDB data (never inventing prices, clients, or results), suggest a short framework and offer to contact me for a custom campaign.`
-      const result = await askAssistant(prompt, `Visitor name: ${getVisitorName(ctx)}`, pref)
+      const result = await askAssistant(prompt, `Visitor name: ${getVisitorName(ctx)}`, pref, String(ctx.from?.id || ''))
       await replyAndLog(ctx, '/adidea', result.reply, result.usedAi, result.language || lang)
       return
     }
@@ -642,7 +757,7 @@ export async function startTelegramBot() {
       await replyAndLog(ctx, '/ask', 'Usage: /ask Do you build websites or run Facebook ads?', false, lang)
       return
     }
-    const limit = checkRateLimit(`tg:${userId}`)
+    const limit = await checkPersistentRateLimit(`tg:${userId}`)
     if (!limit.allowed) {
       await replyAndLog(ctx, '/ask', t(lang).rateLimit(limit.retryAfterSeconds), false, lang)
       return
@@ -661,13 +776,14 @@ export async function startTelegramBot() {
     const userId = String(ctx.from?.id || '')
     const duration = Number(ctx.message?.voice?.duration) || 0
     const { pref, lang: initialLang } = await resolveLang(ctx, '')
+    const settings = await getBotSettings()
 
-    if (!isVoiceEnabled()) {
+    if (!settings.voiceEnabled) {
       await replyAndLog(ctx, 'voice', t(initialLang).voiceDisabled, false, initialLang)
       return
     }
 
-    const limit = checkRateLimit(`tg:${userId}`)
+    const limit = await checkPersistentRateLimit(`tg:${userId}`)
     if (!limit.allowed) {
       await replyAndLog(
         ctx,
@@ -679,7 +795,7 @@ export async function startTelegramBot() {
       return
     }
 
-    const maxSec = getMaxVoiceSeconds()
+    const maxSec = settings.maxVoiceSeconds || 45
     if (duration > maxSec) {
       await replyAndLog(ctx, 'voice', t(initialLang).voiceTooLong(maxSec), false, initialLang)
       return
@@ -727,7 +843,7 @@ export async function startTelegramBot() {
       )
 
       const wantsVoiceReply = await getUserVoicePref(userId)
-      if (wantsVoiceReply && isVoiceReplyEnabled()) {
+      if (wantsVoiceReply && settings.voiceRepliesEnabled) {
         await ctx.sendChatAction('record_voice').catch(() => {})
         const audioReply = await synthesizeVoiceAudio(aiResult.reply, replyLang)
         if (audioReply?.buffer) {
@@ -832,7 +948,7 @@ export async function startTelegramBot() {
       return
     }
 
-    const limit = checkRateLimit(`tg:${userId}`)
+    const limit = await checkPersistentRateLimit(`tg:${userId}`)
     if (!limit.allowed) {
       await replyAndLog(ctx, 'rate_limited', strings.rateLimit(limit.retryAfterSeconds), false, lang)
       return
@@ -883,21 +999,44 @@ export async function startTelegramBot() {
     console.error('[Bot] Runtime error:', error.message)
   })
 
+  const webhookBaseUrl = process.env.TELEGRAM_WEBHOOK_URL?.trim().replace(/\/$/, '')
+  const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || ''
+
   const maxAttempts = 3
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       const me = await bot.telegram.getMe()
+      botInstance = bot
+
+      if (webhookBaseUrl) {
+        const webhookUrl = `${webhookBaseUrl}/api/telegram/webhook`
+        await bot.telegram.setWebhook(
+          webhookUrl,
+          webhookSecret ? { secret_token: webhookSecret } : undefined,
+        )
+        botStatus = {
+          running: true,
+          username: me.username,
+          mode: 'webhook',
+          message: `Webhook active as @${me.username}`,
+        }
+        console.log(`[Bot] Telegram bot running via WEBHOOK as @${me.username} -> ${webhookUrl}`)
+        return bot
+      }
+
+      // Local development: polling mode
+      await bot.telegram.deleteWebhook({ drop_pending_updates: false }).catch(() => {})
       bot.launch().catch((error) => {
         console.error('[Bot] Polling stopped:', error.message)
-        botStatus = { running: false, username: me.username, message: error.message }
+        botStatus = { running: false, username: me.username, mode: 'stopped', message: error.message }
       })
-      botInstance = bot
       botStatus = {
         running: true,
         username: me.username,
+        mode: 'polling',
         message: `Connected as @${me.username}`,
       }
-      console.log(`[Bot] Telegram bot running as @${me.username}`)
+      console.log(`[Bot] Telegram bot running via polling as @${me.username}`)
       return bot
     } catch (error) {
       const isNetworkReset =
@@ -915,6 +1054,7 @@ export async function startTelegramBot() {
       botStatus = {
         running: false,
         username: null,
+        mode: 'error',
         message: error.message,
       }
       return null

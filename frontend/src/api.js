@@ -48,9 +48,39 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
+  logout: () =>
+    request('/api/auth/logout', {
+      method: 'POST',
+    }),
   me: () => request('/api/auth/me'),
 
   getStats: () => request('/api/stats'),
+  getAnalytics: () => request('/api/analytics'),
+
+  getSettings: () => request('/api/settings'),
+  updateSettings: (payload) =>
+    request('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getTeam: () => request('/api/team'),
+  createTeamUser: (payload) =>
+    request('/api/team', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteTeamUser: (id) =>
+    request(`/api/team/${id}`, {
+      method: 'DELETE',
+    }),
+
+  getSubscribers: () => request('/api/subscribers'),
+  sendBroadcast: (payload) =>
+    request('/api/broadcast', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   getProfile: () => request('/api/profile'),
   updateProfile: (payload) =>
