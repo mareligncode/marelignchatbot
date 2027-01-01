@@ -1,5 +1,14 @@
 import mongoose from 'mongoose'
 
+export const LOG_CHANNELS = [
+  'telegram',
+  'dashboard',
+  'website',
+  'whatsapp',
+  'messenger',
+  'instagram',
+]
+
 const messageLogSchema = new mongoose.Schema(
   {
     telegramUserId: {
@@ -50,7 +59,7 @@ const messageLogSchema = new mongoose.Schema(
     },
     channel: {
       type: String,
-      enum: ['telegram', 'dashboard'],
+      enum: LOG_CHANNELS,
       default: 'telegram',
     },
   },

@@ -3,6 +3,7 @@ import cors from 'cors'
 import express from 'express'
 import { connectDatabase, isDbConnected } from './config/db.js'
 import apiRouter from './routes/api.js'
+import publicRouter from './routes/publicRoutes.js'
 import {
   getBotStatus,
   handleTelegramWebhookUpdate,
@@ -75,7 +76,10 @@ app.get('/', (req, res) => {
   })
 })
 
-// All dashboard API endpoints live under /api
+// Phase 7: Public Website Widget & Meta Webhooks (must be mounted before auth)
+app.use('/api', publicRouter)
+
+// All protected dashboard API endpoints live under /api
 app.use('/api', apiRouter)
 
 // 404 handler (Express 5 compatible)

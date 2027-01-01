@@ -5,15 +5,15 @@ import Task, { TASK_CATEGORIES, TASK_PRIORITIES } from '../models/Task.js'
 import Note, { NOTE_CATEGORIES } from '../models/Note.js'
 import MessageLog from '../models/MessageLog.js'
 import Profile from '../models/Profile.js'
-import ContactRequest, { REQUEST_STATUSES } from '../models/ContactRequest.js'
+import ContactRequest, { REQUEST_CHANNELS, REQUEST_STATUSES } from '../models/ContactRequest.js'
 import Faq from '../models/Faq.js'
 import AdminUser, { ADMIN_ROLES } from '../models/AdminUser.js'
 import Subscriber from '../models/Subscriber.js'
 import {
   broadcastTelegramMessage,
   getBotStatus,
-  sendTelegramDirectMessage,
 } from '../bot/telegramBot.js'
+import { getChannelsStatus, sendChannelMessage } from '../services/omnichannelService.js'
 import {
   authenticateAdmin,
   checkLoginRateLimit,
@@ -76,6 +76,7 @@ router.get('/health', async (req, res) => {
       maxSeconds: settings.maxVoiceSeconds,
     },
     maintenanceMode: settings.maintenanceMode,
+    channels: getChannelsStatus(),
     authConfigured: isAdminAuthConfigured(),
     profile: getOwnerProfile(),
     localTime: getCurrentLocalTime(),
@@ -450,11 +451,14 @@ router.delete('/faqs/:id', requireDb, async (req, res) => {
   res.json({ deleted: true, id: req.params.id })
 })
 
-// --- CONTACT REQUESTS (Leads from Telegram "Contact me" flow) ---
+// --- UNIFIED INBOX: CONTACT REQUESTS (Telegram, Website, WhatsApp, Messenger, Instagram) ---
 router.get('/requests', requireDb, async (req, res) => {
   const filter = {}
   if (req.query.status && REQUEST_STATUSES.includes(req.query.status)) {
     filter.status = req.query.status
+  }
+  if (req.query.channel && REQUEST_CHANNELS.includes(req.query.channel)) {
+    filter.channel = req.query.channel
   }
   const requests = await ContactRequest.find(filter).sort({ createdAt: -1 })
   res.json(requests)
@@ -486,7 +490,7 @@ router.patch('/requests/:id', requireDb, async (req, res) => {
   res.json(updated)
 })
 
-// Reply directly from Admin Dashboard -> Client's Telegram chat!
+// Reply directly from Unified Inbox -> Client's channel (Telegram / WhatsApp / Messenger / Instagram)
 router.post('/requests/:id/reply', requireDb, async (req, res) => {
   if (!isValidId(req.params.id)) {
     return res.status(400).json({ error: 'Invalid request ID.' })
@@ -498,14 +502,17 @@ router.post('/requests/:id/reply', requireDb, async (req, res) => {
 
   const request = await ContactRequest.findById(req.params.id)
   if (!request) return res.status(404).json({ error: 'Contact request not found.' })
-  if (!request.telegramUserId) {
-    return res.status(400).json({ error: 'No Telegram chat ID saved for this client.' })
+
+  const channel = request.channel || 'telegram'
+  const recipientId = channel === 'telegram' ? request.telegramUserId : request.externalUserId
+  if (!recipientId) {
+    return res.status(400).json({ error: `No recipient ID saved for this ${channel} request.` })
   }
 
   try {
-    await sendTelegramDirectMessage(request.telegramUserId, text)
+    await sendChannelMessage(channel, recipientId, text)
   } catch (error) {
-    return res.status(502).json({ error: `Could not send Telegram message: ${error.message}` })
+    return res.status(502).json({ error: `Could not send ${channel} message: ${error.message}` })
   }
 
   request.replies.push({
@@ -519,10 +526,10 @@ router.post('/requests/:id/reply', requireDb, async (req, res) => {
   await request.save()
 
   await MessageLog.create({
-    telegramUserId: request.telegramUserId,
+    telegramUserId: channel === 'telegram' ? recipientId : `${channel}:${recipientId}`,
     username: request.name || 'client',
     command: 'owner_reply',
-    userMessage: `Reply to ${request.name}`,
+    userMessage: `Reply to ${request.name} (${channel})`,
     botReply: text.slice(0, 4000),
     usedAi: false,
     channel: 'dashboard',

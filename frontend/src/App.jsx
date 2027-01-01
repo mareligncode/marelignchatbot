@@ -193,6 +193,7 @@ export default function App() {
 
   // Requests CRM filters + direct reply & admin notes drafts
   const [requestFilter, setRequestFilter] = useState('all')
+  const [requestChannelFilter, setRequestChannelFilter] = useState('all')
   const [requestSearch, setRequestSearch] = useState('')
   const [replyDrafts, setReplyDrafts] = useState({})
   const [replySendingId, setReplySendingId] = useState(null)
@@ -451,12 +452,13 @@ export default function App() {
     const q = requestSearch.trim().toLowerCase()
     return requests.filter((r) => {
       if (requestFilter !== 'all' && r.status !== requestFilter) return false
+      if (requestChannelFilter !== 'all' && (r.channel || 'telegram') !== requestChannelFilter) return false
       if (!q) return true
-      return [r.name, r.business, r.need, r.contact, r.telegramUsername]
+      return [r.name, r.business, r.need, r.contact, r.telegramUsername, r.channel]
         .filter(Boolean)
         .some((val) => val.toLowerCase().includes(q))
     })
-  }, [requestFilter, requestSearch, requests])
+  }, [requestChannelFilter, requestFilter, requestSearch, requests])
 
   const filteredFaqs = useMemo(() => {
     const q = faqSearch.trim().toLowerCase()
@@ -1589,6 +1591,20 @@ export default function App() {
                 </div>
 
                 <div className="form-row">
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minWidth: 140 }}
+                    value={requestChannelFilter}
+                    onChange={(e) => setRequestChannelFilter(e.target.value)}
+                    aria-label="Filter by channel"
+                  >
+                    <option value="all">All Channels</option>
+                    <option value="telegram">Telegram</option>
+                    <option value="website">Website</option>
+                    <option value="whatsapp">WhatsApp</option>
+                    <option value="messenger">Messenger</option>
+                    <option value="instagram">Instagram</option>
+                  </select>
                   <div className="search-box">
                     <IconSearch />
                     <input
@@ -1641,6 +1657,9 @@ export default function App() {
                                 }`}
                               >
                                 {req.status}
+                              </span>
+                              <span className="badge badge-muted">
+                                {(req.channel || 'telegram').toUpperCase()}
                               </span>
                               <h3 className="item-title">{req.name}</h3>
                               <span className="meta-time">{formatTime(req.createdAt)}</span>
@@ -1729,12 +1748,14 @@ export default function App() {
                           </div>
                         )}
 
-                        {req.telegramUserId && (
+                        {((req.channel || 'telegram') === 'telegram'
+                          ? Boolean(req.telegramUserId)
+                          : Boolean(req.externalUserId) && (req.channel || '') !== 'website') && (
                           <div className="form-row" style={{ marginBottom: 10 }}>
                             <input
                               type="text"
                               className="input grow"
-                              placeholder={`Reply directly to ${req.name} on Telegram...`}
+                              placeholder={`Reply directly to ${req.name} on ${req.channel || 'telegram'}...`}
                               value={replyDrafts[req._id] || ''}
                               onChange={(e) =>
                                 setReplyDrafts((prev) => ({ ...prev, [req._id]: e.target.value }))
@@ -2806,7 +2827,7 @@ export default function App() {
               )}
             </section>
           )}
-          {/* ========= SETTINGS (PHASE 5) ========= */}
+          {/* ========= SETTINGS (PHASE 5 + PHASE 7 CHANNELS) ========= */}
           {activeTab === 'settings' && (
             <SettingsPanel
               settings={settings}
@@ -2815,6 +2836,8 @@ export default function App() {
               saving={settingsSaving}
               canEdit={user?.role === 'owner'}
               dbOnline={Boolean(health?.database)}
+              channels={health?.channels}
+              onCopy={handleCopy}
             />
           )}
 

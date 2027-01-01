@@ -1,6 +1,7 @@
 import mongoose from 'mongoose'
 
 export const REQUEST_STATUSES = ['new', 'contacted', 'proposal', 'won', 'closed']
+export const REQUEST_CHANNELS = ['telegram', 'website', 'whatsapp', 'messenger', 'instagram']
 
 const replyItemSchema = new mongoose.Schema(
   {
@@ -37,6 +38,17 @@ const contactRequestSchema = new mongoose.Schema(
       trim: true,
       maxlength: 160,
     },
+    // Phase 7: Unified Inbox source channel
+    channel: {
+      type: String,
+      enum: REQUEST_CHANNELS,
+      default: 'telegram',
+      index: true,
+    },
+    externalUserId: {
+      type: String,
+      default: '',
+    },
     telegramUserId: {
       type: String,
       default: '',
@@ -50,7 +62,7 @@ const contactRequestSchema = new mongoose.Schema(
       enum: REQUEST_STATUSES,
       default: 'new',
     },
-    // Phase 4: CRM internal notes & direct Telegram reply timeline
+    // Phase 4: CRM internal notes & direct reply timeline
     adminNotes: {
       type: String,
       default: '',

@@ -145,6 +145,14 @@ function isOwner(ctx) {
   return allowed.includes(senderId)
 }
 
+function isExplicitOwner(ctx) {
+  const allowed = getAllowedOwnerIds()
+  const ownerChat = process.env.OWNER_CHAT_ID?.trim()
+  const senderId = String(ctx.from?.id || '')
+  if (!senderId) return false
+  return allowed.includes(senderId) || (ownerChat && senderId === ownerChat)
+}
+
 function getVisitorName(ctx) {
   return ctx.from?.first_name || ctx.from?.username || 'there'
 }
@@ -402,7 +410,7 @@ export async function startTelegramBot() {
       trackSubscriber(ctx)
     }
     const settings = await getBotSettings()
-    if (settings.maintenanceMode && !isOwner(ctx)) {
+    if (settings.maintenanceMode && !isExplicitOwner(ctx)) {
       if (ctx.message || ctx.callbackQuery) {
         if (ctx.callbackQuery) await ctx.answerCbQuery('Maintenance mode').catch(() => {})
         await ctx.reply(settings.maintenanceMessage || 'Briefly updating — please check back soon!')

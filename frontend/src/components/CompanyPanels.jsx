@@ -1,8 +1,20 @@
 import { useState } from 'react'
-import { IconPlus, IconSend, IconTrash } from './Icons'
+import { IconCopy, IconPlus, IconSend, IconTrash } from './Icons'
 
-export function SettingsPanel({ settings, setSettings, onSave, saving, canEdit, dbOnline }) {
+export function SettingsPanel({
+  settings,
+  setSettings,
+  onSave,
+  saving,
+  canEdit,
+  dbOnline,
+  channels,
+  onCopy,
+}) {
+  const widgetScript = `<script src="${window.location.origin}/chat-widget.js" data-api="${(import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '')}"></script>`
+
   return (
+    <>
     <section className="card">
       <div className="card-header">
         <div>
@@ -180,6 +192,70 @@ export function SettingsPanel({ settings, setSettings, onSave, saving, canEdit, 
         )}
       </form>
     </section>
+
+    <section className="card">
+      <div className="card-header">
+        <div>
+          <h2>Omnichannel Integrations &amp; Website Widget (Phase 7)</h2>
+          <p className="card-sub">
+            One MongoDB + Gemini brain powering Telegram, Website, WhatsApp, Messenger &amp; Instagram
+          </p>
+        </div>
+      </div>
+
+      <div className="kpi-grid" style={{ marginBottom: 16 }}>
+        {Object.entries(
+          channels || {
+            website: { configured: true, label: 'Website Widget' },
+            telegram: { configured: false, label: 'Telegram Bot' },
+            whatsapp: { configured: false, label: 'WhatsApp Business' },
+            messenger: { configured: false, label: 'Facebook Messenger' },
+            instagram: { configured: false, label: 'Instagram DM' },
+          },
+        ).map(([key, info]) => (
+          <div key={key} className="item-card" style={{ padding: 12 }}>
+            <div className="meta-row" style={{ justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: '0.86rem' }}>{info.label}</strong>
+              <span className={`badge ${info.configured ? 'badge-ok' : 'badge-muted'}`}>
+                {info.configured ? 'Ready' : 'Add Key'}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="form-stack">
+        <div>
+          <label className="field-label" htmlFor="widget-embed">
+            1-Line Website Chat Widget Embed Code
+          </label>
+          <div className="form-row">
+            <input
+              id="widget-embed"
+              type="text"
+              className="input grow"
+              readOnly
+              value={widgetScript}
+            />
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onCopy?.(widgetScript, 'Embed script copied!')}
+            >
+              <IconCopy className="icon-sm" /> Copy
+            </button>
+          </div>
+        </div>
+
+        <div className="notice-banner" style={{ marginBottom: 0 }}>
+          <strong>Meta Unified Webhook URL (WhatsApp, Messenger &amp; Instagram):</strong>{' '}
+          <code>/api/webhooks/meta</code> — set <code>META_VERIFY_TOKEN</code>,{' '}
+          <code>META_PAGE_ACCESS_TOKEN</code>, and/or <code>WHATSAPP_ACCESS_TOKEN</code> +{' '}
+          <code>WHATSAPP_PHONE_NUMBER_ID</code> in <code>backend/.env</code>.
+        </div>
+      </div>
+    </section>
+    </>
   )
 }
 
