@@ -84,6 +84,16 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
+  updateRequestNotes: (id, adminNotes) =>
+    request(`/api/requests/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ adminNotes }),
+    }),
+  replyToRequest: (id, text) =>
+    request(`/api/requests/${id}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
   deleteRequest: (id) =>
     request(`/api/requests/${id}`, {
       method: 'DELETE',
@@ -139,5 +149,10 @@ export const api = {
     request('/api/assistant/ask', {
       method: 'POST',
       body: JSON.stringify({ prompt }),
+    }),
+  askVoice: (payload) =>
+    request('/api/assistant/voice', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 }

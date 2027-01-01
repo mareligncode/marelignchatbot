@@ -14,6 +14,10 @@ const userPreferenceSchema = new mongoose.Schema(
       enum: SUPPORTED_LANG_PREFS,
       default: 'auto',
     },
+    voiceReplies: {
+      type: Boolean,
+      default: true,
+    },
     updatedAt: {
       type: Date,
       default: Date.now,

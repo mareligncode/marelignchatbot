@@ -1,6 +1,15 @@
 import mongoose from 'mongoose'
 
-export const REQUEST_STATUSES = ['new', 'contacted', 'closed']
+export const REQUEST_STATUSES = ['new', 'contacted', 'proposal', 'won', 'closed']
+
+const replyItemSchema = new mongoose.Schema(
+  {
+    text: { type: String, required: true, trim: true, maxlength: 2000 },
+    sentBy: { type: String, default: 'admin', trim: true, maxlength: 80 },
+    sentAt: { type: Date, default: Date.now },
+  },
+  { _id: false },
+)
 
 const contactRequestSchema = new mongoose.Schema(
   {
@@ -40,6 +49,17 @@ const contactRequestSchema = new mongoose.Schema(
       type: String,
       enum: REQUEST_STATUSES,
       default: 'new',
+    },
+    // Phase 4: CRM internal notes & direct Telegram reply timeline
+    adminNotes: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 2000,
+    },
+    replies: {
+      type: [replyItemSchema],
+      default: [],
     },
   },
   { timestamps: true },

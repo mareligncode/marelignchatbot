@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, getStoredToken, setStoredToken } from './api'
 import { ActivityBarChart, RequestsDonutChart } from './components/Charts'
 import {
@@ -17,12 +17,14 @@ import {
   IconInbox,
   IconLogout,
   IconMenu,
+  IconMic,
   IconNote,
   IconPlus,
   IconRefresh,
   IconSearch,
   IconSend,
   IconSparkles,
+  IconSquare,
   IconTrash,
 } from './components/Icons'
 
@@ -77,9 +79,21 @@ const TELEGRAM_COMMANDS = [
 const QUICK_AI_PROMPTS = [
   'How much is a Telegram bot?',
   'የቴሌግራም ቦት ዋጋ ስንት ነው?',
-  'What services do you offer?',
+  'Gatiin Telegram bot meeqa?',
   'Name your biggest client and exact ROI.',
 ]
+
+const PREVIEW_BUTTON_LABELS = {
+  en: { about: 'About me', services: 'Services', work: 'My work', prices: 'Prices', contact: 'Contact me' },
+  am: { about: 'ስለ እኔ', services: 'አገልግሎቶች', work: 'ስራዎቼ', prices: 'ዋጋዎች', contact: 'አግኙኝ' },
+  om: { about: "Waa'ee koo", services: 'Tajaajiloota', work: 'Hojii koo', prices: 'Gatiiwwan', contact: 'Na qunnamaa' },
+}
+
+const EMPTY_TRANSLATED_SECTIONS = { bio: '', services: '', myWork: '', prices: '', contactInfo: '' }
+const EMPTY_FAQ_TRANSLATIONS = {
+  am: { question: '', answer: '' },
+  om: { question: '', answer: '' },
+}
 
 function formatTime(value) {
   if (!value) return ''
@@ -159,11 +173,15 @@ export default function App() {
   const [apiError, setApiError] = useState('')
   const [toast, setToast] = useState('')
 
-  // Requests CRM filters
+  // Requests CRM filters + direct reply & admin notes drafts
   const [requestFilter, setRequestFilter] = useState('all')
   const [requestSearch, setRequestSearch] = useState('')
+  const [replyDrafts, setReplyDrafts] = useState({})
+  const [replySendingId, setReplySendingId] = useState(null)
+  const [noteDrafts, setNoteDrafts] = useState({})
+  const [noteSavingId, setNoteSavingId] = useState(null)
 
-  // Persona + Live Telegram Preview
+  // Persona + Live Telegram Preview (EN / AM / OM)
   const [persona, setPersona] = useState({
     displayName: 'Marelign',
     headline: '',
@@ -174,20 +192,28 @@ export default function App() {
     prices: '',
     contactInfo: '',
     extraInstructions: '',
+    translations: {
+      am: { ...EMPTY_TRANSLATED_SECTIONS },
+      om: { ...EMPTY_TRANSLATED_SECTIONS },
+    },
   })
+  const [personaLang, setPersonaLang] = useState('en')
   const [personaSaving, setPersonaSaving] = useState(false)
   const [previewKey, setPreviewKey] = useState('services')
 
-  // FAQs
+  // FAQs (EN / AM / OM)
   const [faqSearch, setFaqSearch] = useState('')
   const [faqFilterCat, setFaqFilterCat] = useState('all')
   const [faqQuestion, setFaqQuestion] = useState('')
   const [faqAnswer, setFaqAnswer] = useState('')
   const [faqCategory, setFaqCategory] = useState('general')
+  const [faqTranslations, setFaqTranslations] = useState(EMPTY_FAQ_TRANSLATIONS)
+  const [showFaqTrans, setShowFaqTrans] = useState(false)
   const [editingFaqId, setEditingFaqId] = useState(null)
   const [editFaqQuestion, setEditFaqQuestion] = useState('')
   const [editFaqAnswer, setEditFaqAnswer] = useState('')
   const [editFaqCategory, setEditFaqCategory] = useState('general')
+  const [editFaqTranslations, setEditFaqTranslations] = useState(EMPTY_FAQ_TRANSLATIONS)
 
   // Tasks
   const [taskTitle, setTaskTitle] = useState('')
@@ -203,10 +229,15 @@ export default function App() {
   const [noteFilterCat, setNoteFilterCat] = useState('all')
   const [noteSearch, setNoteSearch] = useState('')
 
-  // AI Lab & Chat Thread
+  // AI Lab & Voice Recorder
   const [askPrompt, setAskPrompt] = useState('')
   const [askLoading, setAskLoading] = useState(false)
   const [chatHistory, setChatHistory] = useState([])
+  const [voiceLangHint, setVoiceLangHint] = useState('auto')
+  const [isRecording, setIsRecording] = useState(false)
+  const mediaRecorderRef = useRef(null)
+  const recordChunksRef = useRef([])
+  const recordStartRef = useRef(0)
   const [adTopic, setAdTopic] = useState('')
   const [adMode, setAdMode] = useState('adidea')
   const [adOutput, setAdOutput] = useState(null)
@@ -354,11 +385,9 @@ export default function App() {
 
   // Computed analytics & filtered views
   const requestCounts = useMemo(() => {
-    const counts = { all: requests.length, new: 0, contacted: 0, closed: 0 }
+    const counts = { all: requests.length, new: 0, contacted: 0, proposal: 0, won: 0, closed: 0 }
     for (const r of requests) {
-      if (r.status === 'new') counts.new += 1
-      else if (r.status === 'contacted') counts.contacted += 1
-      else if (r.status === 'closed') counts.closed += 1
+      if (counts[r.status] !== undefined) counts[r.status] += 1
     }
     return counts
   }, [requests])
@@ -379,7 +408,18 @@ export default function App() {
     return faqs.filter((f) => {
       if (faqFilterCat !== 'all' && (f.category || 'general') !== faqFilterCat) return false
       if (!q) return true
-      return `${f.question} ${f.answer}`.toLowerCase().includes(q)
+      return [
+        f.question,
+        f.answer,
+        f.translations?.am?.question,
+        f.translations?.am?.answer,
+        f.translations?.om?.question,
+        f.translations?.om?.answer,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
     })
   }, [faqFilterCat, faqSearch, faqs])
 
@@ -389,18 +429,73 @@ export default function App() {
       if (logFilter === 'telegram' && l.channel !== 'telegram') return false
       if (logFilter === 'dashboard' && l.channel !== 'dashboard') return false
       if (logFilter === 'ai' && !l.usedAi) return false
+      if (logFilter === 'voice' && !l.isVoice) return false
+      if (logFilter === 'unanswered' && !l.isUnanswered) return false
+      if (logFilter === 'disliked' && l.feedback !== 'down') return false
       if (!q) return true
       return `${l.command} ${l.username} ${l.userMessage} ${l.botReply}`.toLowerCase().includes(q)
     })
   }, [logFilter, logSearch, logs])
 
+  const getPersonaField = useCallback(
+    (field, lang = personaLang) => {
+      if (lang === 'am' || lang === 'om') {
+        return persona.translations?.[lang]?.[field] || ''
+      }
+      return persona[field] || ''
+    },
+    [persona, personaLang],
+  )
+
+  const setPersonaField = useCallback(
+    (field, value) => {
+      if (personaLang === 'am' || personaLang === 'om') {
+        setPersona((prev) => ({
+          ...prev,
+          translations: {
+            am: { ...EMPTY_TRANSLATED_SECTIONS, ...(prev.translations?.am || {}) },
+            om: { ...EMPTY_TRANSLATED_SECTIONS, ...(prev.translations?.om || {}) },
+            [personaLang]: {
+              ...EMPTY_TRANSLATED_SECTIONS,
+              ...(prev.translations?.[personaLang] || {}),
+              [field]: value,
+            },
+          },
+        }))
+        return
+      }
+      setPersona((prev) => ({ ...prev, [field]: value }))
+    },
+    [personaLang],
+  )
+
   const previewText = useMemo(() => {
-    if (previewKey === 'about') return `👋 About Me — ${persona.displayName}\n${persona.headline}\n\n${persona.bio}`
-    if (previewKey === 'services') return `🛠️ Services I Offer:\n\n${persona.services}`
-    if (previewKey === 'work') return `💼 My Work & Projects:\n\n${persona.myWork}`
-    if (previewKey === 'prices') return `💰 Prices & Packages:\n\n${persona.prices}`
-    return `📩 Contact ${persona.displayName}:\n\n${persona.contactInfo}`
-  }, [persona, previewKey])
+    const pick = (field) => {
+      if (personaLang === 'am' || personaLang === 'om') {
+        const tr = persona.translations?.[personaLang]?.[field]
+        if (tr && tr.trim()) return tr
+      }
+      return persona[field] || ''
+    }
+    if (previewKey === 'about') {
+      const h = personaLang === 'am' ? 'ስለ እኔ' : personaLang === 'om' ? "Waa'ee koo" : 'About Me'
+      return `👋 ${h} — ${persona.displayName}\n${persona.headline}\n\n${pick('bio')}`
+    }
+    if (previewKey === 'services') {
+      const h = personaLang === 'am' ? 'የምሰጣቸው አገልግሎቶች' : personaLang === 'om' ? 'Tajaajiloota ani kennu' : 'Services I Offer'
+      return `🛠️ ${h}:\n\n${pick('services')}`
+    }
+    if (previewKey === 'work') {
+      const h = personaLang === 'am' ? 'ስራዎቼ እና ፕሮጀክቶቼ' : personaLang === 'om' ? 'Hojii koo fi Pirojektota' : 'My Work & Projects'
+      return `💼 ${h}:\n\n${pick('myWork')}`
+    }
+    if (previewKey === 'prices') {
+      const h = personaLang === 'am' ? 'ዋጋዎች እና ፓኬጆች' : personaLang === 'om' ? 'Gatiiwwan fi Paakeejota' : 'Prices & Packages'
+      return `💰 ${h}:\n\n${pick('prices')}`
+    }
+    const h = personaLang === 'am' ? 'እንገናኝ' : personaLang === 'om' ? 'Haa wal qunnamnu' : 'Contact'
+    return `📩 ${h} — ${persona.displayName}:\n\n${pick('contactInfo')}`
+  }, [persona, personaLang, previewKey])
 
   // Handlers
   async function handleLoginSubmit(e) {
@@ -458,6 +553,51 @@ export default function App() {
     }
   }
 
+  async function handleSendDirectReply(reqItem) {
+    const text = String(replyDrafts[reqItem._id] || '').trim()
+    if (!text) return
+    setReplySendingId(reqItem._id)
+    try {
+      await api.replyToRequest(reqItem._id, text)
+      setReplyDrafts((prev) => ({ ...prev, [reqItem._id]: '' }))
+      const [reqData, statsData, logsData] = await Promise.all([
+        api.getRequests('all'),
+        api.getStats(),
+        api.getLogs(50),
+      ])
+      setRequests(reqData)
+      setStats(statsData)
+      setLogs(logsData)
+      showToast(`Sent reply directly to ${reqItem.name} on Telegram!`)
+    } catch (err) {
+      handleApiFailure(err)
+    } finally {
+      setReplySendingId(null)
+    }
+  }
+
+  async function handleSaveAdminNotes(reqItem) {
+    const notesText =
+      noteDrafts[reqItem._id] !== undefined ? noteDrafts[reqItem._id] : reqItem.adminNotes || ''
+    setNoteSavingId(reqItem._id)
+    try {
+      await api.updateRequestNotes(reqItem._id, notesText)
+      setRequests(await api.getRequests('all'))
+      showToast('Follow-up notes saved!')
+    } catch (err) {
+      handleApiFailure(err)
+    } finally {
+      setNoteSavingId(null)
+    }
+  }
+
+  function handleTurnLogIntoFaq(questionText) {
+    setFaqQuestion(String(questionText || '').slice(0, 280))
+    setFaqAnswer('')
+    navigateTo('faqs')
+    showToast('Question loaded in FAQ form — write your exact answer!')
+  }
+
   async function handleAddFaq(e) {
     e.preventDefault()
     if (!faqQuestion.trim() || !faqAnswer.trim()) return
@@ -466,12 +606,15 @@ export default function App() {
         question: faqQuestion.trim(),
         answer: faqAnswer.trim(),
         category: faqCategory,
+        translations: faqTranslations,
       })
       setFaqQuestion('')
       setFaqAnswer('')
       setFaqCategory('general')
+      setFaqTranslations(EMPTY_FAQ_TRANSLATIONS)
+      setShowFaqTrans(false)
       setFaqs(await api.getFaqs())
-      showToast('FAQ added! AI can now use it.')
+      showToast('FAQ added! AI can now use EN/AM/OM.')
     } catch (err) {
       handleApiFailure(err)
     }
@@ -482,6 +625,16 @@ export default function App() {
     setEditFaqQuestion(faq.question)
     setEditFaqAnswer(faq.answer)
     setEditFaqCategory(faq.category || 'general')
+    setEditFaqTranslations({
+      am: {
+        question: faq.translations?.am?.question || '',
+        answer: faq.translations?.am?.answer || '',
+      },
+      om: {
+        question: faq.translations?.om?.question || '',
+        answer: faq.translations?.om?.answer || '',
+      },
+    })
   }
 
   async function handleSaveEditFaq(id) {
@@ -491,6 +644,7 @@ export default function App() {
         question: editFaqQuestion.trim(),
         answer: editFaqAnswer.trim(),
         category: editFaqCategory,
+        translations: editFaqTranslations,
       })
       setEditingFaqId(null)
       setFaqs(await api.getFaqs())
@@ -631,6 +785,94 @@ export default function App() {
       ])
     } finally {
       setAskLoading(false)
+    }
+  }
+
+  async function toggleVoiceRecording() {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop()
+      setIsRecording(false)
+      return
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('Microphone recording is not supported in this browser.')
+      return
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : 'audio/ogg'
+      const recorder = new MediaRecorder(stream, { mimeType: preferredMime })
+      recordChunksRef.current = []
+      recordStartRef.current = Date.now()
+      mediaRecorderRef.current = recorder
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) recordChunksRef.current.push(event.data)
+      }
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop())
+        const durationSec = Math.max(1, Math.round((Date.now() - recordStartRef.current) / 1000))
+        const blob = new Blob(recordChunksRef.current, { type: preferredMime.split(';')[0] })
+        if (blob.size < 200) {
+          showToast('Recording was too short. Try again.')
+          return
+        }
+
+        const reader = new FileReader()
+        reader.onloadend = async () => {
+          const base64 = String(reader.result || '').split(',')[1] || ''
+          setAskLoading(true)
+          try {
+            const result = await api.askVoice({
+              audioBase64: base64,
+              mimeType: blob.type || 'audio/webm',
+              preferredLang: voiceLangHint,
+              duration: durationSec,
+            })
+            setChatHistory((prev) => [
+              ...prev,
+              {
+                role: 'user',
+                text: result.transcript ? `🎤 ${result.transcript}` : `🎤 [Voice ${durationSec}s]`,
+              },
+              {
+                role: 'bot',
+                text: result.reply,
+                usedAi: result.usedAi,
+                provider: `${result.provider} · ${(result.language || 'en').toUpperCase()}`,
+                audioUrl: result.audioBase64
+                  ? `data:${result.audioMimeType || 'audio/wav'};base64,${result.audioBase64}`
+                  : null,
+              },
+            ])
+            const [statsData, logsData] = await Promise.all([api.getStats(), api.getLogs(50)])
+            setStats(statsData)
+            setLogs(logsData)
+          } catch (err) {
+            handleApiFailure(err)
+            setChatHistory((prev) => [
+              ...prev,
+              { role: 'bot', text: `Voice error: ${err.message}`, usedAi: false, provider: 'Error' },
+            ])
+          } finally {
+            setAskLoading(false)
+          }
+        }
+        reader.readAsDataURL(blob)
+      }
+
+      recorder.start()
+      setIsRecording(true)
+      showToast('Recording... tap Stop when finished.')
+    } catch (err) {
+      showToast(`Mic access denied: ${err.message}`)
     }
   }
 
@@ -900,6 +1142,13 @@ export default function App() {
               </span>
               <span>{health?.ai?.configured ? 'Active' : 'Free'}</span>
             </div>
+            <div className="health-row">
+              <span className="health-dot-label">
+                <span className={`dot ${health?.voice?.enabled ? 'dot-ok' : 'dot-warn'}`} />
+                Voice
+              </span>
+              <span>{health?.voice?.enabled ? 'On' : 'Off'}</span>
+            </div>
           </div>
 
           <button type="button" className="btn btn-danger btn-full btn-sm" onClick={() => handleLogout()}>
@@ -1151,6 +1400,8 @@ export default function App() {
                     { id: 'all', label: `All (${requestCounts.all})` },
                     { id: 'new', label: `New (${requestCounts.new})` },
                     { id: 'contacted', label: `Contacted (${requestCounts.contacted})` },
+                    { id: 'proposal', label: `Proposal (${requestCounts.proposal})` },
+                    { id: 'won', label: `Won (${requestCounts.won})` },
                     { id: 'closed', label: `Closed (${requestCounts.closed})` },
                   ].map((pill) => (
                     <button
@@ -1226,12 +1477,14 @@ export default function App() {
                           <div className="form-row">
                             <select
                               className="select"
-                              style={{ width: 'auto', minWidth: 128 }}
+                              style={{ width: 'auto', minWidth: 132 }}
                               value={req.status}
                               onChange={(e) => handleUpdateRequestStatus(req._id, e.target.value)}
                             >
                               <option value="new">New</option>
                               <option value="contacted">Contacted</option>
+                              <option value="proposal">Proposal</option>
+                              <option value="won">Won</option>
                               <option value="closed">Closed</option>
                             </select>
                             <button
@@ -1260,7 +1513,7 @@ export default function App() {
                           </div>
                         </div>
 
-                        <div className="meta-row">
+                        <div className="meta-row" style={{ marginBottom: 12 }}>
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
@@ -1273,11 +1526,81 @@ export default function App() {
                               href={tgUrl}
                               target="_blank"
                               rel="noreferrer"
-                              className="btn btn-primary btn-sm"
+                              className="btn btn-secondary btn-sm"
                             >
                               <IconExternal className="icon-sm" /> Open {req.telegramUsername}
                             </a>
                           )}
+                        </div>
+
+                        {/* Phase 4: Reply History + Direct Telegram Reply Box */}
+                        {req.replies && req.replies.length > 0 && (
+                          <div className="stack-list" style={{ marginBottom: 10, gap: 6 }}>
+                            {req.replies.map((rep, i) => (
+                              <div
+                                key={`${req._id}-rep-${i}`}
+                                style={{
+                                  padding: '8px 12px',
+                                  borderRadius: 8,
+                                  background: 'rgba(251, 173, 24, 0.08)',
+                                  border: '1px solid rgba(251, 173, 24, 0.25)',
+                                  fontSize: '0.84rem',
+                                }}
+                              >
+                                <div className="meta-time" style={{ marginBottom: 2 }}>
+                                  You ({rep.sentBy}) · {formatTime(rep.sentAt)}
+                                </div>
+                                <div>{rep.text}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {req.telegramUserId && (
+                          <div className="form-row" style={{ marginBottom: 10 }}>
+                            <input
+                              type="text"
+                              className="input grow"
+                              placeholder={`Reply directly to ${req.name} on Telegram...`}
+                              value={replyDrafts[req._id] || ''}
+                              onChange={(e) =>
+                                setReplyDrafts((prev) => ({ ...prev, [req._id]: e.target.value }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={replySendingId === req._id || !replyDrafts[req._id]?.trim()}
+                              onClick={() => handleSendDirectReply(req)}
+                            >
+                              <IconSend className="icon-sm" />
+                              {replySendingId === req._id ? 'Sending...' : 'Send Reply'}
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="form-row">
+                          <input
+                            type="text"
+                            className="input grow"
+                            placeholder="Internal follow-up notes (private, only you see this)..."
+                            value={
+                              noteDrafts[req._id] !== undefined
+                                ? noteDrafts[req._id]
+                                : req.adminNotes || ''
+                            }
+                            onChange={(e) =>
+                              setNoteDrafts((prev) => ({ ...prev, [req._id]: e.target.value }))
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={noteSavingId === req._id}
+                            onClick={() => handleSaveAdminNotes(req)}
+                          >
+                            {noteSavingId === req._id ? 'Saving...' : 'Save Note'}
+                          </button>
                         </div>
                       </article>
                     )
@@ -1295,138 +1618,188 @@ export default function App() {
                   <div>
                     <h2>Edit Bot Content</h2>
                     <p className="card-sub">
-                      Saving updates Telegram buttons &amp; Gemini AI immediately
+                      {personaLang === 'en'
+                        ? 'Default English content — used when translations are blank'
+                        : personaLang === 'am'
+                          ? 'Optional አማርኛ translation — leave any box blank to fall back to English'
+                          : 'Optional Afaan Oromoo translation — leave any box blank to fall back to English'}
                     </p>
                   </div>
-                  <span className="badge badge-gold">MongoDB Live</span>
+                  <div className="pill-strip">
+                    {[
+                      { id: 'en', label: 'EN' },
+                      { id: 'am', label: 'አማርኛ' },
+                      { id: 'om', label: 'Afaan Oromoo' },
+                    ].map((l) => (
+                      <button
+                        key={l.id}
+                        type="button"
+                        className={`filter-pill ${personaLang === l.id ? 'active' : ''}`}
+                        onClick={() => setPersonaLang(l.id)}
+                      >
+                        {l.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <form className="form-stack" onSubmit={handleSavePersona}>
-                  <div className="form-row">
-                    <div className="grow">
-                      <label className="field-label" htmlFor="persona-name">
-                        Display Name
-                      </label>
-                      <input
-                        id="persona-name"
-                        type="text"
-                        className="input"
-                        value={persona.displayName}
-                        onChange={(e) => setPersona({ ...persona, displayName: e.target.value })}
-                      />
-                    </div>
-                    <div className="grow">
-                      <label className="field-label" htmlFor="persona-location">
-                        Location
-                      </label>
-                      <input
-                        id="persona-location"
-                        type="text"
-                        className="input"
-                        value={persona.location}
-                        onChange={(e) => setPersona({ ...persona, location: e.target.value })}
-                      />
-                    </div>
-                  </div>
+                  {personaLang === 'en' && (
+                    <>
+                      <div className="form-row">
+                        <div className="grow">
+                          <label className="field-label" htmlFor="persona-name">
+                            Display Name
+                          </label>
+                          <input
+                            id="persona-name"
+                            type="text"
+                            className="input"
+                            value={persona.displayName}
+                            onChange={(e) => setPersona({ ...persona, displayName: e.target.value })}
+                          />
+                        </div>
+                        <div className="grow">
+                          <label className="field-label" htmlFor="persona-location">
+                            Location
+                          </label>
+                          <input
+                            id="persona-location"
+                            type="text"
+                            className="input"
+                            value={persona.location}
+                            onChange={(e) => setPersona({ ...persona, location: e.target.value })}
+                          />
+                        </div>
+                      </div>
 
-                  <div>
-                    <label className="field-label" htmlFor="persona-headline">
-                      Headline / Roles
-                    </label>
-                    <input
-                      id="persona-headline"
-                      type="text"
-                      className="input"
-                      value={persona.headline}
-                      onChange={(e) => setPersona({ ...persona, headline: e.target.value })}
-                    />
-                  </div>
+                      <div>
+                        <label className="field-label" htmlFor="persona-headline">
+                          Headline / Roles
+                        </label>
+                        <input
+                          id="persona-headline"
+                          type="text"
+                          className="input"
+                          value={persona.headline}
+                          onChange={(e) => setPersona({ ...persona, headline: e.target.value })}
+                        />
+                      </div>
+                    </>
+                  )}
 
                   <div>
                     <label className="field-label" htmlFor="persona-bio">
-                      About Me Button
+                      {PREVIEW_BUTTON_LABELS[personaLang].about} ({personaLang.toUpperCase()})
                     </label>
                     <textarea
                       id="persona-bio"
                       className="textarea"
+                      placeholder={
+                        personaLang === 'en'
+                          ? ''
+                          : 'Optional — leave empty to use your English text'
+                      }
                       onFocus={() => setPreviewKey('about')}
-                      value={persona.bio}
-                      onChange={(e) => setPersona({ ...persona, bio: e.target.value })}
+                      value={getPersonaField('bio')}
+                      onChange={(e) => setPersonaField('bio', e.target.value)}
                     />
                   </div>
 
                   <div>
                     <label className="field-label" htmlFor="persona-services">
-                      Services Button
+                      {PREVIEW_BUTTON_LABELS[personaLang].services} ({personaLang.toUpperCase()})
                     </label>
                     <textarea
                       id="persona-services"
                       className="textarea"
+                      placeholder={
+                        personaLang === 'en'
+                          ? ''
+                          : 'Optional — leave empty to use your English text'
+                      }
                       onFocus={() => setPreviewKey('services')}
-                      value={persona.services}
-                      onChange={(e) => setPersona({ ...persona, services: e.target.value })}
+                      value={getPersonaField('services')}
+                      onChange={(e) => setPersonaField('services', e.target.value)}
                     />
                   </div>
 
                   <div>
                     <label className="field-label" htmlFor="persona-work">
-                      My Work Button
+                      {PREVIEW_BUTTON_LABELS[personaLang].work} ({personaLang.toUpperCase()})
                     </label>
                     <textarea
                       id="persona-work"
                       className="textarea"
+                      placeholder={
+                        personaLang === 'en'
+                          ? ''
+                          : 'Optional — leave empty to use your English text'
+                      }
                       onFocus={() => setPreviewKey('work')}
-                      value={persona.myWork || ''}
-                      onChange={(e) => setPersona({ ...persona, myWork: e.target.value })}
+                      value={getPersonaField('myWork')}
+                      onChange={(e) => setPersonaField('myWork', e.target.value)}
                     />
                   </div>
 
                   <div>
                     <label className="field-label" htmlFor="persona-prices">
-                      Prices Button
+                      {PREVIEW_BUTTON_LABELS[personaLang].prices} ({personaLang.toUpperCase()})
                     </label>
                     <textarea
                       id="persona-prices"
                       className="textarea"
+                      placeholder={
+                        personaLang === 'en'
+                          ? ''
+                          : 'Optional — leave empty to use your English text'
+                      }
                       onFocus={() => setPreviewKey('prices')}
-                      value={persona.prices || ''}
-                      onChange={(e) => setPersona({ ...persona, prices: e.target.value })}
+                      value={getPersonaField('prices')}
+                      onChange={(e) => setPersonaField('prices', e.target.value)}
                     />
                   </div>
 
                   <div>
                     <label className="field-label" htmlFor="persona-contact">
-                      Contact Me Intro
+                      {PREVIEW_BUTTON_LABELS[personaLang].contact} Intro ({personaLang.toUpperCase()})
                     </label>
                     <textarea
                       id="persona-contact"
                       className="textarea"
+                      placeholder={
+                        personaLang === 'en'
+                          ? ''
+                          : 'Optional — leave empty to use your English text'
+                      }
                       onFocus={() => setPreviewKey('contact')}
-                      value={persona.contactInfo}
-                      onChange={(e) => setPersona({ ...persona, contactInfo: e.target.value })}
+                      value={getPersonaField('contactInfo')}
+                      onChange={(e) => setPersonaField('contactInfo', e.target.value)}
                     />
                   </div>
 
-                  <div>
-                    <label className="field-label" htmlFor="persona-rules">
-                      AI Tone &amp; Extra Rules
-                    </label>
-                    <textarea
-                      id="persona-rules"
-                      className="textarea"
-                      value={persona.extraInstructions}
-                      onChange={(e) =>
-                        setPersona({ ...persona, extraInstructions: e.target.value })
-                      }
-                    />
-                  </div>
+                  {personaLang === 'en' && (
+                    <div>
+                      <label className="field-label" htmlFor="persona-rules">
+                        AI Tone &amp; Extra Rules
+                      </label>
+                      <textarea
+                        id="persona-rules"
+                        className="textarea"
+                        value={persona.extraInstructions}
+                        onChange={(e) =>
+                          setPersona({ ...persona, extraInstructions: e.target.value })
+                        }
+                      />
+                    </div>
+                  )}
 
                   <button
                     type="submit"
                     className="btn btn-primary"
                     disabled={!health?.database || personaSaving}
                   >
-                    {personaSaving ? 'Saving to MongoDB...' : 'Save Changes'}
+                    {personaSaving ? 'Saving to MongoDB...' : 'Save All Languages'}
                   </button>
                 </form>
               </section>
@@ -1435,23 +1808,23 @@ export default function App() {
                 <div className="tg-preview">
                   <div className="tg-preview-head">
                     <div className="tg-avatar">{profileName.charAt(0).toUpperCase()}</div>
-                    <div>
+                    <div style={{ flex: 1 }}>
                       <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
-                        {profileName} Bot Preview
+                        {profileName} Bot Preview ({personaLang.toUpperCase()})
                       </div>
                       <div style={{ fontSize: '0.74rem', color: '#8fa9be' }}>
-                        Tap a button below to preview
+                        Tap buttons to test live fallback &amp; translations
                       </div>
                     </div>
                   </div>
                   <div className="tg-bubble">{previewText}</div>
                   <div className="tg-keyboard">
                     {[
-                      { key: 'about', label: 'About me' },
-                      { key: 'services', label: 'Services' },
-                      { key: 'work', label: 'My work' },
-                      { key: 'prices', label: 'Prices' },
-                      { key: 'contact', label: 'Contact me' },
+                      { key: 'about', label: PREVIEW_BUTTON_LABELS[personaLang].about },
+                      { key: 'services', label: PREVIEW_BUTTON_LABELS[personaLang].services },
+                      { key: 'work', label: PREVIEW_BUTTON_LABELS[personaLang].work },
+                      { key: 'prices', label: PREVIEW_BUTTON_LABELS[personaLang].prices },
+                      { key: 'contact', label: PREVIEW_BUTTON_LABELS[personaLang].contact },
                     ].map((btn) => (
                       <button
                         key={btn.key}
@@ -1504,10 +1877,75 @@ export default function App() {
                   </div>
                   <textarea
                     className="textarea"
-                    placeholder="Write the exact answer..."
+                    placeholder="English answer..."
                     value={faqAnswer}
                     onChange={(e) => setFaqAnswer(e.target.value)}
                   />
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setShowFaqTrans((v) => !v)}
+                    >
+                      {showFaqTrans ? 'Hide' : '+ Add'} አማርኛ / Afaan Oromoo translations
+                    </button>
+                  </div>
+                  {showFaqTrans && (
+                    <div className="grid-2" style={{ marginBottom: 0 }}>
+                      <div className="form-stack">
+                        <div className="detail-label">አማርኛ (Optional)</div>
+                        <input
+                          type="text"
+                          className="input"
+                          placeholder="ጥያቄ (አማርኛ)..."
+                          value={faqTranslations.am.question}
+                          onChange={(e) =>
+                            setFaqTranslations((prev) => ({
+                              ...prev,
+                              am: { ...prev.am, question: e.target.value },
+                            }))
+                          }
+                        />
+                        <textarea
+                          className="textarea"
+                          placeholder="መልስ (አማርኛ)..."
+                          value={faqTranslations.am.answer}
+                          onChange={(e) =>
+                            setFaqTranslations((prev) => ({
+                              ...prev,
+                              am: { ...prev.am, answer: e.target.value },
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="form-stack">
+                        <div className="detail-label">Afaan Oromoo (Optional)</div>
+                        <input
+                          type="text"
+                          className="input"
+                          placeholder="Gaaffii (Afaan Oromoo)..."
+                          value={faqTranslations.om.question}
+                          onChange={(e) =>
+                            setFaqTranslations((prev) => ({
+                              ...prev,
+                              om: { ...prev.om, question: e.target.value },
+                            }))
+                          }
+                        />
+                        <textarea
+                          className="textarea"
+                          placeholder="Deebii (Afaan Oromoo)..."
+                          value={faqTranslations.om.answer}
+                          onChange={(e) =>
+                            setFaqTranslations((prev) => ({
+                              ...prev,
+                              om: { ...prev.om, answer: e.target.value },
+                            }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
                   <div>
                     <button type="submit" className="btn btn-primary" disabled={!health?.database}>
                       <IconPlus className="icon-sm" /> Add FAQ
@@ -1561,6 +1999,60 @@ export default function App() {
                               value={editFaqAnswer}
                               onChange={(e) => setEditFaqAnswer(e.target.value)}
                             />
+                            <div className="grid-2" style={{ marginBottom: 0 }}>
+                              <div className="form-stack">
+                                <div className="detail-label">አማርኛ (Optional)</div>
+                                <input
+                                  type="text"
+                                  className="input"
+                                  placeholder="ጥያቄ (አማርኛ)"
+                                  value={editFaqTranslations.am.question}
+                                  onChange={(e) =>
+                                    setEditFaqTranslations((prev) => ({
+                                      ...prev,
+                                      am: { ...prev.am, question: e.target.value },
+                                    }))
+                                  }
+                                />
+                                <textarea
+                                  className="textarea"
+                                  placeholder="መልስ (አማርኛ)"
+                                  value={editFaqTranslations.am.answer}
+                                  onChange={(e) =>
+                                    setEditFaqTranslations((prev) => ({
+                                      ...prev,
+                                      am: { ...prev.am, answer: e.target.value },
+                                    }))
+                                  }
+                                />
+                              </div>
+                              <div className="form-stack">
+                                <div className="detail-label">Afaan Oromoo (Optional)</div>
+                                <input
+                                  type="text"
+                                  className="input"
+                                  placeholder="Gaaffii (Afaan Oromoo)"
+                                  value={editFaqTranslations.om.question}
+                                  onChange={(e) =>
+                                    setEditFaqTranslations((prev) => ({
+                                      ...prev,
+                                      om: { ...prev.om, question: e.target.value },
+                                    }))
+                                  }
+                                />
+                                <textarea
+                                  className="textarea"
+                                  placeholder="Deebii (Afaan Oromoo)"
+                                  value={editFaqTranslations.om.answer}
+                                  onChange={(e) =>
+                                    setEditFaqTranslations((prev) => ({
+                                      ...prev,
+                                      om: { ...prev.om, answer: e.target.value },
+                                    }))
+                                  }
+                                />
+                              </div>
+                            </div>
                             <div className="form-row">
                               <select
                                 className="select"
@@ -1593,7 +2085,16 @@ export default function App() {
                         ) : (
                           <>
                             <div className="item-top" style={{ marginBottom: 8 }}>
-                              <span className="badge badge-gold">{faq.category || 'general'}</span>
+                              <div className="meta-row">
+                                <span className="badge badge-gold">{faq.category || 'general'}</span>
+                                <span className="badge badge-muted">EN</span>
+                                {faq.translations?.am?.answer?.trim() && (
+                                  <span className="badge badge-navy">AM</span>
+                                )}
+                                {faq.translations?.om?.answer?.trim() && (
+                                  <span className="badge badge-ok">OM</span>
+                                )}
+                              </div>
                               <div className="form-row">
                                 <button
                                   type="button"
@@ -1888,7 +2389,7 @@ export default function App() {
                 <div className="chat-thread">
                   {chatHistory.length === 0 ? (
                     <div className="empty-state">
-                      Try asking a question in English or አማርኛ — or click a test chip above!
+                      Type a question or tap the mic to speak in English, አማርኛ, or Afaan Oromoo!
                     </div>
                   ) : (
                     chatHistory.map((m, idx) => (
@@ -1897,6 +2398,9 @@ export default function App() {
                         className={m.role === 'user' ? 'bubble-user' : 'bubble-bot'}
                       >
                         <div>{m.text}</div>
+                        {m.audioUrl && (
+                          <audio className="voice-audio" controls src={m.audioUrl} />
+                        )}
                         {m.role === 'bot' && m.provider && (
                           <div style={{ marginTop: 6 }}>
                             <span className={`badge ${m.usedAi ? 'badge-gold' : 'badge-muted'}`}>
@@ -1909,6 +2413,37 @@ export default function App() {
                   )}
                 </div>
 
+                <div className="form-row" style={{ marginBottom: 8 }}>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minWidth: 140 }}
+                    value={voiceLangHint}
+                    onChange={(e) => setVoiceLangHint(e.target.value)}
+                    aria-label="Voice language hint"
+                  >
+                    <option value="auto">Mic: Auto</option>
+                    <option value="en">Mic: English</option>
+                    <option value="am">Mic: አማርኛ</option>
+                    <option value="om">Mic: Afaan Oromoo</option>
+                  </select>
+                  <button
+                    type="button"
+                    className={`btn ${isRecording ? 'btn-recording' : 'btn-secondary'}`}
+                    onClick={toggleVoiceRecording}
+                    disabled={askLoading && !isRecording}
+                  >
+                    {isRecording ? (
+                      <>
+                        <IconSquare className="icon-sm" /> Stop &amp; Send
+                      </>
+                    ) : (
+                      <>
+                        <IconMic className="icon-sm" /> Voice Test
+                      </>
+                    )}
+                  </button>
+                </div>
+
                 <form
                   className="form-row"
                   onSubmit={(e) => {
@@ -1919,7 +2454,7 @@ export default function App() {
                   <input
                     type="text"
                     className="input grow"
-                    placeholder="Type a test message (EN or አማርኛ)..."
+                    placeholder="Type a message (EN / አማርኛ / Afaan Oromoo)..."
                     value={askPrompt}
                     onChange={(e) => setAskPrompt(e.target.value)}
                   />
@@ -2014,6 +2549,9 @@ export default function App() {
                     { id: 'telegram', label: 'Telegram' },
                     { id: 'dashboard', label: 'Dashboard' },
                     { id: 'ai', label: 'Gemini AI' },
+                    { id: 'voice', label: 'Voice' },
+                    { id: 'unanswered', label: `Unanswered (${stats.unansweredCount || 0})` },
+                    { id: 'disliked', label: '👎 Disliked' },
                   ].map((pill) => (
                     <button
                       key={pill.id}
@@ -2049,6 +2587,20 @@ export default function App() {
                           {log.channel}
                         </span>
                         {log.usedAi && <span className="badge badge-gold">Gemini AI</span>}
+                        {log.isVoice && (
+                          <span className="badge badge-navy">
+                            🎤 Voice{log.voiceDuration ? ` · ${log.voiceDuration}s` : ''}
+                          </span>
+                        )}
+                        {log.isUnanswered && (
+                          <span className="badge badge-danger">Unanswered</span>
+                        )}
+                        {log.feedback === 'up' && (
+                          <span className="badge badge-ok">👍 Helpful</span>
+                        )}
+                        {log.feedback === 'down' && (
+                          <span className="badge badge-danger">👎 Needs FAQ</span>
+                        )}
                         <span className="meta-time">
                           {log.username} · {formatTime(log.createdAt)}
                         </span>
@@ -2063,6 +2615,18 @@ export default function App() {
                       >
                         {log.botReply}
                       </p>
+                      {(log.isUnanswered || log.feedback === 'down') &&
+                        ['chat', '/ask', 'voice'].includes(log.command) && (
+                          <div style={{ marginTop: 10 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => handleTurnLogIntoFaq(log.userMessage)}
+                            >
+                              <IconPlus className="icon-sm" /> Turn into FAQ
+                            </button>
+                          </div>
+                        )}
                     </article>
                   ))}
                 </div>

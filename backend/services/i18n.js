@@ -286,6 +286,13 @@ export const STRINGS = {
     apiError: (name) =>
       `Sorry, I'm having a temporary issue generating a reply right now. Please try again in a moment, or tap "Contact me" to reach me (${name}) directly.`,
     unknownCmd: 'Unknown command. Send /help to see available commands.',
+    voiceHeard: (text) => `🎤 I heard: "${text}"`,
+    voiceTooLong: (sec) => `⏳ Please keep voice messages under ${sec} seconds so I can reply fast.`,
+    voiceDisabled: 'Voice messages are turned off right now. Please type your message instead!',
+    voiceNotClear: 'I could not clearly hear that voice message. Please try speaking a little closer to your mic or type your question!',
+    voiceFailed: (name) => `Sorry, I had trouble processing that voice note. Please try again, type your question, or tap "Contact me" to reach me (${name}).`,
+    voiceToggleOn: '🔊 Voice replies turned ON. Send me a voice note anytime!',
+    voiceToggleOff: '🔇 Voice replies turned OFF. I will reply with text only.',
     summaryLabels: { name: 'Name', business: 'Business', need: 'Need', contact: 'Contact' },
   },
   am: {
@@ -325,6 +332,13 @@ export const STRINGS = {
     apiError: (name) =>
       `ይቅርታ፣ አሁን መልስ ለማዘጋጀት ጊዜያዊ ችግር አጋጥሞኛል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ ወይም «አግኙኝ» የሚለውን ቁልፍ ይጫኑ እና እኔ (${name}) በግሌ እመልስልዎታለሁ።`,
     unknownCmd: 'ያልታወቀ ትዕዛዝ ነው። ሁሉንም ትዕዛዞች ለማየት /help ይላኩ።',
+    voiceHeard: (text) => `🎤 የሰማሁት: "${text}"`,
+    voiceTooLong: (sec) => `⏳ እባክዎ የድምጽ መልዕክትዎ ከ${sec} ሰከንድ አያስበልጡ።`,
+    voiceDisabled: 'የድምጽ መልዕክቶች አሁን ተዘግተዋል። እባክዎ በጽሑፍ ይላኩ!',
+    voiceNotClear: 'ድምጽዎን በግልጽ መስማት አልቻልኩም። እባክዎ እንደገና በግልጽ ይናገሩ ወይም በጽሑፍ ይላኩ!',
+    voiceFailed: (name) => `ይቅርታ፣ የድምጽ መልዕክቱን ለመረዳት ችግር አጋጥሞኛል። እባክዎ እንደገና ይሞክሩ ወይም «አግኙኝ» ይጫኑ (${name})።`,
+    voiceToggleOn: '🔊 የድምጽ መልስ በርቷል። በማንኛውም ጊዜ የድምጽ መልዕክት መላክ ይችላሉ!',
+    voiceToggleOff: '🔇 የድምጽ መልስ ጠፍቷል። በጽሑፍ ብቻ እመልስልዎታለሁ።',
     summaryLabels: { name: 'ስም', business: 'ድርጅት', need: 'ፍላጎት', contact: 'መገኛ' },
   },
   om: {
@@ -364,6 +378,13 @@ export const STRINGS = {
     apiError: (name) =>
       `Dhiifama, amma deebii qopheessuu irratti rakkoon yeroof na mudateera. Maaloo yeroo muraasa booda yaalaa ykn "Na qunnamaa" tuqaa; ani (${name}) dhuunfaan isiniif deebisa.`,
     unknownCmd: 'Ajajni kun hin beekamu. Ajajaalee hunda ilaaluuf /help ergaa.',
+    voiceHeard: (text) => `🎤 Waanan dhaga'e: "${text}"`,
+    voiceTooLong: (sec) => `⏳ Maaloo ergaan sagalee keessanii sekondii ${sec} hin caaliin.`,
+    voiceDisabled: 'Ergaan sagalee amma cufameera. Maaloo barreeffamaan naaf ergaa!',
+    voiceNotClear: 'Sagalee keessan ifatti dhaga\'uu hin dandeenye. Maaloo irra deebi\'aa dubbadhaa ykn barreeffamaan ergaa!',
+    voiceFailed: (name) => `Dhiifama, ergaa sagalee sana hubachuu irratti rakkoon mudateera. Maaloo irra deebi'aa yaalaa ykn "Na qunnamaa" tuqaa (${name}).`,
+    voiceToggleOn: '🔊 Deebiin sagalee banameera. Yeroo kamuu ergaa sagalee naaf erguu dandeessu!',
+    voiceToggleOff: '🔇 Deebiin sagalee cufameera. Barreeffamaan qofa isiniif deebisa.',
     summaryLabels: { name: 'Maqaa', business: 'Daldala', need: 'Barbaachisummaa', contact: 'Qunnamtii' },
   },
 }

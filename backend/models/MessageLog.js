@@ -5,6 +5,7 @@ const messageLogSchema = new mongoose.Schema(
     telegramUserId: {
       type: String,
       default: '',
+      index: true,
     },
     username: {
       type: String,
@@ -27,6 +28,25 @@ const messageLogSchema = new mongoose.Schema(
     usedAi: {
       type: Boolean,
       default: false,
+    },
+    isVoice: {
+      type: Boolean,
+      default: false,
+    },
+    voiceDuration: {
+      type: Number,
+      default: 0,
+    },
+    // Phase 4: User feedback rating & unanswered tracker
+    feedback: {
+      type: String,
+      enum: ['none', 'up', 'down'],
+      default: 'none',
+    },
+    isUnanswered: {
+      type: Boolean,
+      default: false,
+      index: true,
     },
     channel: {
       type: String,

@@ -7,7 +7,7 @@ import MessageLog from '../models/MessageLog.js'
 import Profile from '../models/Profile.js'
 import ContactRequest, { REQUEST_STATUSES } from '../models/ContactRequest.js'
 import Faq from '../models/Faq.js'
-import { getBotStatus } from '../bot/telegramBot.js'
+import { getBotStatus, sendTelegramDirectMessage } from '../bot/telegramBot.js'
 import {
   checkLoginRateLimit,
   clearLoginRateLimit,
@@ -29,6 +29,13 @@ import {
   parseTextAndCategory,
 } from '../services/assistantService.js'
 import { checkRateLimit } from '../services/rateLimiter.js'
+import {
+  getMaxVoiceSeconds,
+  isVoiceEnabled,
+  isVoiceReplyEnabled,
+  synthesizeVoiceAudio,
+  transcribeAndDetectAudio,
+} from '../services/voiceService.js'
 
 const router = express.Router()
 
@@ -54,6 +61,11 @@ router.get('/health', (req, res) => {
     ai: {
       configured: isAiConfigured(),
       provider: getAiProviderName(),
+    },
+    voice: {
+      enabled: isVoiceEnabled(),
+      repliesEnabled: isVoiceReplyEnabled(),
+      maxSeconds: getMaxVoiceSeconds(),
     },
     authConfigured: isAdminAuthConfigured(),
     profile: getOwnerProfile(),
@@ -123,6 +135,7 @@ router.get('/stats', async (req, res) => {
     totalLogs,
     totalRequests,
     newRequests,
+    unansweredCount,
     catCounts,
   ] = await Promise.all([
     Task.countDocuments(),
@@ -132,6 +145,7 @@ router.get('/stats', async (req, res) => {
     MessageLog.countDocuments(),
     ContactRequest.countDocuments(),
     ContactRequest.countDocuments({ status: 'new' }),
+    MessageLog.countDocuments({ isUnanswered: true }),
     Task.aggregate([
       { $match: { completed: false } },
       { $group: { _id: '$category', count: { $sum: 1 } } },
@@ -151,14 +165,40 @@ router.get('/stats', async (req, res) => {
     totalLogs,
     totalRequests,
     newRequests,
+    unansweredCount,
     byCategory,
     database: true,
   })
 })
 
+function sanitizeProfileTranslations(raw) {
+  const cleanSection = (sec) => ({
+    bio: String(sec?.bio || '').trim(),
+    services: String(sec?.services || '').trim(),
+    myWork: String(sec?.myWork || '').trim(),
+    prices: String(sec?.prices || '').trim(),
+    contactInfo: String(sec?.contactInfo || '').trim(),
+  })
+  return {
+    am: cleanSection(raw?.am),
+    om: cleanSection(raw?.om),
+  }
+}
+
+function sanitizeFaqTranslations(raw) {
+  const cleanFaq = (item) => ({
+    question: String(item?.question || '').trim(),
+    answer: String(item?.answer || '').trim(),
+  })
+  return {
+    am: cleanFaq(raw?.am),
+    om: cleanFaq(raw?.om),
+  }
+}
+
 // --- BOT PERSONA ("Respond AS Me") ---
 router.get('/profile', async (req, res) => {
-  const persona = await getPersona()
+  const persona = await getPersona('en')
   res.json(persona)
 })
 
@@ -173,7 +213,10 @@ router.put('/profile', requireDb, async (req, res) => {
     prices,
     contactInfo,
     extraInstructions,
+    translations,
   } = req.body || {}
+
+  const cleanTranslations = sanitizeProfileTranslations(translations)
 
   const updated = await Profile.findOneAndUpdate(
     { key: 'owner' },
@@ -188,6 +231,7 @@ router.put('/profile', requireDb, async (req, res) => {
         prices: String(prices || '').trim(),
         contactInfo: String(contactInfo || '').trim(),
         extraInstructions: String(extraInstructions || '').trim(),
+        translations: cleanTranslations,
       },
     },
     { new: true, upsert: true, runValidators: true },
@@ -203,10 +247,11 @@ router.put('/profile', requireDb, async (req, res) => {
     prices: updated.prices,
     contactInfo: updated.contactInfo,
     extraInstructions: updated.extraInstructions,
+    translations: sanitizeProfileTranslations(updated.translations),
   })
 })
 
-// --- FAQs (Stored in MongoDB and used directly by Gemini AI) ---
+// --- FAQs (Stored in MongoDB with EN/AM/OM and used directly by Gemini AI) ---
 router.get('/faqs', requireDb, async (req, res) => {
   const faqs = await Faq.find().sort({ createdAt: -1 })
   res.json(faqs)
@@ -216,10 +261,11 @@ router.post('/faqs', requireDb, async (req, res) => {
   const question = String(req.body?.question || '').trim()
   const answer = String(req.body?.answer || '').trim()
   const category = String(req.body?.category || 'general').trim() || 'general'
+  const translations = sanitizeFaqTranslations(req.body?.translations)
   if (!question || !answer) {
     return res.status(400).json({ error: 'Both question and answer are required.' })
   }
-  const faq = await Faq.create({ question, answer, category })
+  const faq = await Faq.create({ question, answer, category, translations })
   res.status(201).json(faq)
 })
 
@@ -230,12 +276,13 @@ router.put('/faqs/:id', requireDb, async (req, res) => {
   const question = String(req.body?.question || '').trim()
   const answer = String(req.body?.answer || '').trim()
   const category = String(req.body?.category || 'general').trim() || 'general'
+  const translations = sanitizeFaqTranslations(req.body?.translations)
   if (!question || !answer) {
     return res.status(400).json({ error: 'Both question and answer are required.' })
   }
   const updated = await Faq.findByIdAndUpdate(
     req.params.id,
-    { question, answer, category },
+    { question, answer, category, translations },
     { new: true, runValidators: true },
   )
   if (!updated) return res.status(404).json({ error: 'FAQ not found.' })
@@ -265,16 +312,71 @@ router.patch('/requests/:id', requireDb, async (req, res) => {
   if (!isValidId(req.params.id)) {
     return res.status(400).json({ error: 'Invalid request ID.' })
   }
-  if (!REQUEST_STATUSES.includes(req.body?.status)) {
-    return res.status(400).json({ error: 'Invalid status.' })
+  const updates = {}
+  if (req.body?.status !== undefined) {
+    if (!REQUEST_STATUSES.includes(req.body.status)) {
+      return res.status(400).json({ error: 'Invalid status.' })
+    }
+    updates.status = req.body.status
+  }
+  if (typeof req.body?.adminNotes === 'string') {
+    updates.adminNotes = req.body.adminNotes.trim().slice(0, 2000)
+  }
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ error: 'No valid fields to update.' })
   }
   const updated = await ContactRequest.findByIdAndUpdate(
     req.params.id,
-    { status: req.body.status },
+    updates,
     { new: true, runValidators: true },
   )
   if (!updated) return res.status(404).json({ error: 'Contact request not found.' })
   res.json(updated)
+})
+
+// Reply directly from Admin Dashboard -> Client's Telegram chat!
+router.post('/requests/:id/reply', requireDb, async (req, res) => {
+  if (!isValidId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid request ID.' })
+  }
+  const text = String(req.body?.text || '').trim()
+  if (!text) {
+    return res.status(400).json({ error: 'Reply message cannot be empty.' })
+  }
+
+  const request = await ContactRequest.findById(req.params.id)
+  if (!request) return res.status(404).json({ error: 'Contact request not found.' })
+  if (!request.telegramUserId) {
+    return res.status(400).json({ error: 'No Telegram chat ID saved for this client.' })
+  }
+
+  try {
+    await sendTelegramDirectMessage(request.telegramUserId, text)
+  } catch (error) {
+    return res.status(502).json({ error: `Could not send Telegram message: ${error.message}` })
+  }
+
+  request.replies.push({
+    text,
+    sentBy: req.admin?.username || 'admin',
+    sentAt: new Date(),
+  })
+  if (request.status === 'new') {
+    request.status = 'contacted'
+  }
+  await request.save()
+
+  await MessageLog.create({
+    telegramUserId: request.telegramUserId,
+    username: request.name || 'client',
+    command: 'owner_reply',
+    userMessage: `Reply to ${request.name}`,
+    botReply: text.slice(0, 4000),
+    usedAi: false,
+    channel: 'dashboard',
+  })
+
+  return res.json(request)
 })
 
 router.delete('/requests/:id', requireDb, async (req, res) => {
@@ -458,7 +560,9 @@ router.post('/assistant/ask', async (req, res) => {
       error:
         lang === 'am'
           ? `ብዙ መልዕክቶችን ልከዋል። እባክዎ ${limit.retryAfterSeconds} ሰከንድ ቆይተው ይሞክሩ።`
-          : `Too many messages. Please wait ${limit.retryAfterSeconds} seconds and try again.`,
+          : lang === 'om'
+            ? `Ergaawwan baay'ee ergitan. Maaloo sekondii ${limit.retryAfterSeconds} eegaa yaalaa.`
+            : `Too many messages. Please wait ${limit.retryAfterSeconds} seconds and try again.`,
     })
   }
 
@@ -471,11 +575,101 @@ router.post('/assistant/ask', async (req, res) => {
       userMessage: prompt,
       botReply: result.reply.slice(0, 4000),
       usedAi: result.usedAi,
+      isUnanswered: Boolean(result.isUnanswered),
       channel: 'dashboard',
     })
   }
 
   res.json(result)
+})
+
+// Voice Assistant test endpoint for Dashboard AI Lab
+router.post('/assistant/voice', async (req, res) => {
+  if (!isVoiceEnabled()) {
+    return res.status(503).json({ error: 'Voice feature is disabled in backend/.env.' })
+  }
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    return res.status(503).json({ error: 'GEMINI_API_KEY is required for voice processing.' })
+  }
+
+  const limit = checkRateLimit(`web_voice:${req.ip || 'local'}`)
+  if (!limit.allowed) {
+    return res.status(429).json({
+      error: `Too many voice messages. Please wait ${limit.retryAfterSeconds} seconds.`,
+    })
+  }
+
+  const { audioBase64, mimeType, preferredLang, duration } = req.body || {}
+  if (!audioBase64 || typeof audioBase64 !== 'string') {
+    return res.status(400).json({ error: 'Audio data is required.' })
+  }
+
+  const audioBuffer = Buffer.from(audioBase64, 'base64')
+  if (audioBuffer.length === 0 || audioBuffer.length > 4 * 1024 * 1024) {
+    return res.status(400).json({ error: 'Audio clip is empty or exceeds 4 MB limit.' })
+  }
+
+  try {
+    const stt = await transcribeAndDetectAudio(
+      audioBuffer,
+      String(mimeType || 'audio/webm'),
+      String(preferredLang || 'auto'),
+    )
+    if (!stt.transcript) {
+      return res.json({
+        transcript: '',
+        language: stt.language,
+        reply: 'Could not hear clearly. Please try speaking again closer to your microphone.',
+        usedAi: false,
+        provider: 'STT',
+        audioBase64: null,
+        audioMimeType: null,
+      })
+    }
+
+    const aiResult = await askAssistant(
+      stt.transcript,
+      'Visitor testing via Dashboard AI Lab voice microphone.',
+      preferredLang && preferredLang !== 'auto' ? preferredLang : stt.language,
+    )
+
+    let replyAudioBase64 = null
+    let replyAudioMimeType = null
+    if (isVoiceReplyEnabled()) {
+      const tts = await synthesizeVoiceAudio(aiResult.reply, aiResult.language || stt.language)
+      if (tts?.buffer) {
+        replyAudioBase64 = tts.buffer.toString('base64')
+        replyAudioMimeType = tts.mimeType
+      }
+    }
+
+    if (isDbConnected()) {
+      await MessageLog.create({
+        username: getOwnerProfile().name,
+        command: 'voice',
+        userMessage: stt.transcript.slice(0, 2000),
+        botReply: aiResult.reply.slice(0, 4000),
+        usedAi: aiResult.usedAi,
+        isVoice: true,
+        voiceDuration: Number(duration) || 0,
+        isUnanswered: Boolean(aiResult.isUnanswered),
+        channel: 'dashboard',
+      })
+    }
+
+    return res.json({
+      transcript: stt.transcript,
+      language: aiResult.language || stt.language,
+      reply: aiResult.reply,
+      usedAi: aiResult.usedAi,
+      provider: aiResult.provider,
+      audioBase64: replyAudioBase64,
+      audioMimeType: replyAudioMimeType,
+    })
+  } catch (error) {
+    console.error('[API Voice] Error:', error.message)
+    return res.status(500).json({ error: error.message || 'Voice processing failed.' })
+  }
 })
 
 export default router

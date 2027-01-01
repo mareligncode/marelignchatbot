@@ -1,5 +1,16 @@
 import mongoose from 'mongoose'
 
+const localizedSectionSchema = new mongoose.Schema(
+  {
+    bio: { type: String, default: '', trim: true, maxlength: 1500 },
+    services: { type: String, default: '', trim: true, maxlength: 1500 },
+    myWork: { type: String, default: '', trim: true, maxlength: 2000 },
+    prices: { type: String, default: '', trim: true, maxlength: 2000 },
+    contactInfo: { type: String, default: '', trim: true, maxlength: 1000 },
+  },
+  { _id: false },
+)
+
 const profileSchema = new mongoose.Schema(
   {
     key: {
@@ -63,9 +74,14 @@ const profileSchema = new mongoose.Schema(
     extraInstructions: {
       type: String,
       default:
-        'Respond warmly, clearly, and confidently in the first person ("I", "me", "my"). Match the visitor\'s language when possible (English or Amharic). Only quote prices listed in my Prices section — never invent new prices or deadlines.',
+        'Respond warmly, clearly, and confidently in the first person ("I", "me", "my"). Match the visitor\'s language (English, Amharic, or Afaan Oromo). Never invent prices, clients, or results.',
       trim: true,
       maxlength: 2000,
+    },
+    // Optional native translations (blank fields cleanly fall back to English)
+    translations: {
+      am: { type: localizedSectionSchema, default: () => ({}) },
+      om: { type: localizedSectionSchema, default: () => ({}) },
     },
   },
   { timestamps: true },

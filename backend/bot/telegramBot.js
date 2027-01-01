@@ -27,12 +27,35 @@ import {
   t,
 } from '../services/i18n.js'
 import { checkRateLimit } from '../services/rateLimiter.js'
+import {
+  downloadTelegramVoice,
+  getMaxVoiceSeconds,
+  isVoiceEnabled,
+  isVoiceReplyEnabled,
+  synthesizeVoiceAudio,
+  transcribeAndDetectAudio,
+} from '../services/voiceService.js'
 
 let botInstance = null
 let botStatus = { running: false, username: null, message: 'Not started' }
 
 export function getBotStatus() {
   return botStatus
+}
+
+/**
+ * Allows the Admin Dashboard to send a direct message straight to a client's
+ * Telegram chat (Phase 4: Human Handoff & Reply from Dashboard).
+ */
+export async function sendTelegramDirectMessage(chatId, text) {
+  if (!botInstance) {
+    throw new Error('Telegram bot is not currently running.')
+  }
+  const cleanId = String(chatId || '').trim()
+  if (!cleanId) {
+    throw new Error('Client Telegram chat ID is missing.')
+  }
+  return botInstance.telegram.sendMessage(cleanId, String(text || '').slice(0, 4000))
 }
 
 function getAllowedOwnerIds() {
@@ -61,8 +84,38 @@ function getCommandArg(ctx) {
   return text.slice(firstSpace + 1).trim()
 }
 
-// --- USER LANGUAGE PREFERENCES (MongoDB + in-memory fallback) ---
+// --- USER PREFERENCES (Language + Voice Replies in MongoDB + fallback) ---
 const langFallbackCache = new Map()
+const voiceFallbackCache = new Map()
+
+async function getUserVoicePref(userId) {
+  if (!userId) return true
+  if (isDbConnected()) {
+    try {
+      const doc = await UserPreference.findOne({ telegramUserId: userId }).lean()
+      if (typeof doc?.voiceReplies === 'boolean') return doc.voiceReplies
+    } catch (error) {
+      console.error('[Bot] Failed to load voice preference:', error.message)
+    }
+  }
+  return voiceFallbackCache.has(userId) ? voiceFallbackCache.get(userId) : true
+}
+
+async function setUserVoicePref(userId, voiceReplies) {
+  if (!userId) return
+  voiceFallbackCache.set(userId, voiceReplies)
+  if (isDbConnected()) {
+    try {
+      await UserPreference.findOneAndUpdate(
+        { telegramUserId: userId },
+        { $set: { voiceReplies, updatedAt: new Date() } },
+        { upsert: true },
+      )
+    } catch (error) {
+      console.error('[Bot] Failed to save voice preference:', error.message)
+    }
+  }
+}
 
 async function getUserLangPref(userId) {
   if (!userId) return 'auto'
@@ -101,21 +154,45 @@ async function resolveLang(ctx, sampleText = '') {
 }
 
 // --- LOGGING ---
-async function saveLog(ctx, command, userMessage, botReply, usedAi = false) {
-  if (!isDbConnected()) return
+async function saveLog(ctx, command, userMessage, botReply, usedAi = false, meta = {}) {
+  if (!isDbConnected()) return null
   try {
-    await MessageLog.create({
+    return await MessageLog.create({
       telegramUserId: String(ctx.from?.id || ''),
       username: ctx.from?.username || ctx.from?.first_name || 'visitor',
       command,
       userMessage: String(userMessage || '').slice(0, 2000),
       botReply: String(botReply || '').slice(0, 4000),
       usedAi,
+      isVoice: Boolean(meta.isVoice),
+      voiceDuration: Number(meta.duration) || 0,
+      isUnanswered: Boolean(meta.isUnanswered),
       channel: 'telegram',
     })
   } catch (error) {
     console.error('[Bot] Failed to save message log:', error.message)
+    return null
   }
+}
+
+/**
+ * Builds inline quick-action + feedback buttons under AI replies.
+ */
+function buildAiInlineKeyboard(lang = 'en', logId = '') {
+  const pricesLabel = lang === 'am' ? 'ዋጋዎች' : lang === 'om' ? 'Gatiiwwan' : 'Prices'
+  const contactLabel = lang === 'am' ? 'አግኙኝ' : lang === 'om' ? 'Na qunnamaa' : 'Contact me'
+  const rows = []
+  if (logId) {
+    rows.push([
+      Markup.button.callback('👍', `fb:up:${logId}`),
+      Markup.button.callback('👎', `fb:down:${logId}`),
+    ])
+  }
+  rows.push([
+    Markup.button.callback(pricesLabel, 'act:prices'),
+    Markup.button.callback(contactLabel, 'act:contact'),
+  ])
+  return Markup.inlineKeyboard(rows)
 }
 
 // --- CONTACT SESSION STORAGE (MongoDB + in-memory fallback) ---
@@ -246,8 +323,8 @@ export async function startTelegramBot() {
   })
 
   bot.start(async (ctx) => {
-    const persona = await getPersona()
     const { lang } = await resolveLang(ctx, '')
+    const persona = await getPersona(lang)
     const strings = t(lang)
     const parts = [
       strings.welcome(getVisitorName(ctx), persona),
@@ -292,44 +369,56 @@ export async function startTelegramBot() {
 
   bot.command('lang', sendLanguagePicker)
   bot.hears(BUTTON_REGEX.language, sendLanguagePicker)
+
+  // Toggle voice note replies ON/OFF per user
+  bot.command('voice', async (ctx) => {
+    const userId = String(ctx.from?.id || '')
+    const { lang } = await resolveLang(ctx, '')
+    const arg = getCommandArg(ctx).toLowerCase()
+    const current = await getUserVoicePref(userId)
+    const next = arg === 'on' ? true : arg === 'off' ? false : !current
+    await setUserVoicePref(userId, next)
+    const msg = next ? t(lang).voiceToggleOn : t(lang).voiceToggleOff
+    await replyAndLog(ctx, '/voice', msg, false, lang)
+  })
   bot.hears(/^english$/i, (ctx) => applyLanguageChoice(ctx, 'en'))
   bot.hears(/^(አማርኛ|amharic)$/i, (ctx) => applyLanguageChoice(ctx, 'am'))
   bot.hears(/^(afaan oromoo|afaan oromo|oromo|oromoo)$/i, (ctx) => applyLanguageChoice(ctx, 'om'))
   bot.hears(/^(auto|auto \(detect\))$/i, (ctx) => applyLanguageChoice(ctx, 'auto'))
 
-  // --- PUBLIC PROFILE BUTTONS & COMMANDS (Stored in MongoDB) ---
+  // --- PUBLIC PROFILE BUTTONS & COMMANDS (Stored in MongoDB with EN/AM/OM) ---
   async function sendAboutMe(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
     const { lang } = await resolveLang(ctx, ctx.message?.text)
-    const persona = await getPersona()
+    const persona = await getPersona(lang)
     await replyAndLog(ctx, '/about', t(lang).aboutHeader(persona), false, lang)
   }
 
   async function sendServices(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
     const { lang } = await resolveLang(ctx, ctx.message?.text)
-    const persona = await getPersona()
+    const persona = await getPersona(lang)
     await replyAndLog(ctx, '/services', t(lang).servicesHeader(persona), false, lang)
   }
 
   async function sendMyWork(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
     const { lang } = await resolveLang(ctx, ctx.message?.text)
-    const persona = await getPersona()
+    const persona = await getPersona(lang)
     await replyAndLog(ctx, '/work', t(lang).workHeader(persona), false, lang)
   }
 
   async function sendPrices(ctx) {
     await clearContactSession(String(ctx.from?.id || ''))
     const { lang } = await resolveLang(ctx, ctx.message?.text)
-    const persona = await getPersona()
+    const persona = await getPersona(lang)
     await replyAndLog(ctx, '/prices', t(lang).pricesHeader(persona), false, lang)
   }
 
   async function startContactFlow(ctx) {
     const userId = String(ctx.from?.id || '')
     const { lang } = await resolveLang(ctx, ctx.message?.text)
-    const persona = await getPersona()
+    const persona = await getPersona(lang)
     const steps = getContactSteps(lang)
     await saveContactSession(userId, { stepIndex: 0, data: {} })
 
@@ -547,18 +636,117 @@ export async function startTelegramBot() {
 
   bot.command('ask', async (ctx) => {
     const question = getCommandArg(ctx)
+    const userId = String(ctx.from?.id || '')
     const { pref, lang } = await resolveLang(ctx, question)
     if (!question) {
       await replyAndLog(ctx, '/ask', 'Usage: /ask Do you build websites or run Facebook ads?', false, lang)
       return
     }
-    const limit = checkRateLimit(`tg:${ctx.from?.id}`)
+    const limit = checkRateLimit(`tg:${userId}`)
     if (!limit.allowed) {
       await replyAndLog(ctx, '/ask', t(lang).rateLimit(limit.retryAfterSeconds), false, lang)
       return
     }
-    const result = await askAssistant(question, `Visitor name: ${getVisitorName(ctx)}`, pref)
-    await replyAndLog(ctx, '/ask', result.reply, result.usedAi, result.language || lang)
+    const result = await askAssistant(question, `Visitor name: ${getVisitorName(ctx)}`, pref, userId)
+    const replyLang = result.language || lang
+    const logDoc = await saveLog(ctx, '/ask', question, result.reply, result.usedAi, {
+      isUnanswered: result.isUnanswered,
+    })
+    const safeText = result.reply.length > 4000 ? `${result.reply.slice(0, 3997)}...` : result.reply
+    await ctx.reply(safeText, buildAiInlineKeyboard(replyLang, logDoc?._id?.toString() || ''))
+  })
+
+  // --- VOICE MESSAGES (Speech-to-Text + Grounded AI + Optional Voice Reply) ---
+  bot.on('voice', async (ctx) => {
+    const userId = String(ctx.from?.id || '')
+    const duration = Number(ctx.message?.voice?.duration) || 0
+    const { pref, lang: initialLang } = await resolveLang(ctx, '')
+
+    if (!isVoiceEnabled()) {
+      await replyAndLog(ctx, 'voice', t(initialLang).voiceDisabled, false, initialLang)
+      return
+    }
+
+    const limit = checkRateLimit(`tg:${userId}`)
+    if (!limit.allowed) {
+      await replyAndLog(
+        ctx,
+        'rate_limited',
+        t(initialLang).rateLimit(limit.retryAfterSeconds),
+        false,
+        initialLang,
+      )
+      return
+    }
+
+    const maxSec = getMaxVoiceSeconds()
+    if (duration > maxSec) {
+      await replyAndLog(ctx, 'voice', t(initialLang).voiceTooLong(maxSec), false, initialLang)
+      return
+    }
+
+    if (!isAiConfigured() || !process.env.GEMINI_API_KEY?.trim()) {
+      const persona = await getPersona(initialLang)
+      await replyAndLog(ctx, 'voice', t(initialLang).voiceFailed(persona.displayName), false, initialLang)
+      return
+    }
+
+    try {
+      await ctx.sendChatAction('typing')
+      const audioBuffer = await downloadTelegramVoice(ctx, ctx.message.voice.file_id)
+      const mimeType = ctx.message.voice.mime_type || 'audio/ogg'
+      const stt = await transcribeAndDetectAudio(audioBuffer, mimeType, pref)
+      const replyLang = pref === 'auto' ? stt.language : pref
+      const strings = t(replyLang)
+
+      if (!stt.transcript) {
+        await saveLog(ctx, 'voice', `[Voice ${duration}s]`, strings.voiceNotClear, false, {
+          isVoice: true,
+          duration,
+        })
+        await ctx.reply(strings.voiceNotClear, getMainMenuKeyboard(replyLang))
+        return
+      }
+
+      const aiResult = await askAssistant(
+        stt.transcript,
+        `Visitor name: ${getVisitorName(ctx)} (via voice message)`,
+        replyLang,
+        userId,
+      )
+      const fullReply = `${strings.voiceHeard(stt.transcript)}\n\n${aiResult.reply}`
+      const voiceLogDoc = await saveLog(ctx, 'voice', stt.transcript, fullReply, aiResult.usedAi, {
+        isVoice: true,
+        duration,
+        isUnanswered: aiResult.isUnanswered,
+      })
+
+      await ctx.reply(
+        fullReply.length > 4000 ? `${fullReply.slice(0, 3997)}...` : fullReply,
+        buildAiInlineKeyboard(replyLang, voiceLogDoc?._id?.toString() || ''),
+      )
+
+      const wantsVoiceReply = await getUserVoicePref(userId)
+      if (wantsVoiceReply && isVoiceReplyEnabled()) {
+        await ctx.sendChatAction('record_voice').catch(() => {})
+        const audioReply = await synthesizeVoiceAudio(aiResult.reply, replyLang)
+        if (audioReply?.buffer) {
+          await ctx.replyWithAudio(
+            { source: audioReply.buffer, filename: audioReply.filename },
+            { title: 'Reply from Marelign' },
+          )
+        }
+      }
+    } catch (error) {
+      console.error('[Voice] Processing failed:', error.message)
+      const persona = await getPersona(initialLang)
+      const fallbackMsg = t(initialLang).voiceFailed(persona.displayName)
+      await saveLog(ctx, 'voice', `[Voice ${duration}s]`, fallbackMsg, false, {
+        isVoice: true,
+        duration,
+      })
+      await ctx.reply(fallbackMsg, getMainMenuKeyboard(initialLang))
+    }
   })
 
   // --- TEXT MESSAGES (Active Contact Form OR Multilingual Grounded AI) ---
@@ -650,8 +838,45 @@ export async function startTelegramBot() {
       return
     }
 
-    const result = await askAssistant(text, `Visitor name: ${getVisitorName(ctx)}`, pref)
-    await replyAndLog(ctx, 'chat', result.reply, result.usedAi, result.language || lang)
+    const result = await askAssistant(text, `Visitor name: ${getVisitorName(ctx)}`, pref, userId)
+    const replyLang = result.language || lang
+    const logDoc = await saveLog(ctx, 'chat', text, result.reply, result.usedAi, {
+      isUnanswered: result.isUnanswered,
+    })
+    const safeText = result.reply.length > 4000 ? `${result.reply.slice(0, 3997)}...` : result.reply
+    await ctx.reply(safeText, buildAiInlineKeyboard(replyLang, logDoc?._id?.toString() || ''))
+  })
+
+  // --- INLINE BUTTON CALLBACKS (Feedback 👍/👎 & Quick Actions) ---
+  bot.on('callback_query', async (ctx) => {
+    const data = String(ctx.callbackQuery?.data || '')
+
+    if (data.startsWith('fb:')) {
+      const [, rating, logId] = data.split(':')
+      if ((rating === 'up' || rating === 'down') && logId && isDbConnected()) {
+        try {
+          await MessageLog.findByIdAndUpdate(logId, { feedback: rating })
+        } catch (error) {
+          console.error('[Bot] Failed to save feedback:', error.message)
+        }
+      }
+      await ctx.answerCbQuery(rating === 'up' ? 'Thanks for the feedback! 👍' : 'Thanks! I will improve this answer.')
+      return
+    }
+
+    if (data === 'act:prices') {
+      await ctx.answerCbQuery()
+      await sendPrices(ctx)
+      return
+    }
+
+    if (data === 'act:contact') {
+      await ctx.answerCbQuery()
+      await startContactFlow(ctx)
+      return
+    }
+
+    await ctx.answerCbQuery()
   })
 
   bot.catch((error) => {

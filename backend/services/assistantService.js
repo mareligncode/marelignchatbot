@@ -2,6 +2,7 @@ import { isDbConnected } from '../config/db.js'
 import Profile from '../models/Profile.js'
 import Note from '../models/Note.js'
 import Faq from '../models/Faq.js'
+import MessageLog from '../models/MessageLog.js'
 import { detectLanguage, t } from './i18n.js'
 
 export { detectLanguage }
@@ -80,51 +81,176 @@ async function ensureDefaultFaqs() {
         answer:
           'I offer MERN stack web development, custom Telegram bots with AI automation, social media management, and Facebook/Meta Ads setup and optimization.',
         category: 'services',
+        translations: {
+          am: {
+            question: 'ምን አይነት አገልግሎቶችን ትሰጣለህ?',
+            answer:
+              'የMERN ድረ-ገጽ ግንባታ፣ የAI Telegram ቦቶች፣ የሶሻል ሚዲያ አስተዳደር እና የFacebook/Meta ማስታወቂያ አገልግሎቶችን እሰጣለሁ።',
+          },
+          om: {
+            question: 'Tajaajiloota akkamii kennita?',
+            answer:
+              'Weebsaayitii MERN, Telegram bot AI waliin, bulchiinsa sooshaal miidiyaa, fi beeksisa Facebook/Meta nan hojjedha.',
+          },
+        },
       },
       {
         question: 'How do I start a project with you?',
         answer:
           'Tap the "Contact me" button and share your name, business, what you need, and phone number or Telegram username. I will review it and reply personally.',
         category: 'general',
+        translations: {
+          am: {
+            question: 'ከአንተ ጋር ስራ እንዴት መጀመር እችላለሁ?',
+            answer:
+              '«አግኙኝ» የሚለውን ቁልፍ ይጫኑና ስምዎን፣ ድርጅትዎን፣ ፍላጎትዎን እና ስልክ ወይም Telegram username ይላኩ። በግሌ አይቼ እመልስልዎታለሁ።',
+          },
+          om: {
+            question: 'Si waliin hojii akkamittin jalqaba?',
+            answer:
+              'Qubee "Na qunnamaa" tuqaa; maqaa, daldala, maal akka barbaaddan, fi bilbila ykn Telegram username keessan naaf ergaa. Dhuunfaan isiniif deebisa.',
+          },
+        },
       },
       {
-        question: 'Do you speak Amharic and English?',
-        answer: 'Yes, I can communicate in both Amharic and English.',
+        question: 'Which languages do you speak?',
+        answer: 'I can communicate in English, Amharic, and Afaan Oromo.',
         category: 'general',
+        translations: {
+          am: {
+            question: 'የትኞቹን ቋንቋዎች ትናገራለህ?',
+            answer: 'በEnglish፣ በአማርኛ እና በAfaan Oromoo መግባባት እችላለሁ።',
+          },
+          om: {
+            question: 'Afaanota kam dubbatta?',
+            answer: 'English, አማርኛ fi Afaan Oromoo dubbachuu nan danda’a.',
+          },
+        },
       },
     ])
-    console.log('[FAQ] Seeded 3 sample FAQs in MongoDB (edit anytime in dashboard!).')
+    console.log('[FAQ] Seeded 3 multilingual sample FAQs in MongoDB (edit anytime in dashboard!).')
   } catch (error) {
     console.error('[FAQ] Failed to seed default FAQs:', error.message)
   }
 }
 
-export async function getPersona() {
+function emptyLocalizedSections() {
+  return { bio: '', services: '', myWork: '', prices: '', contactInfo: '' }
+}
+
+/**
+ * Picks a localized field when present, otherwise cleanly falls back to English.
+ */
+function pickLocalized(doc, lang, field, fallback) {
+  if (lang === 'am' || lang === 'om') {
+    const translated = doc?.translations?.[lang]?.[field]
+    if (translated && String(translated).trim()) {
+      return String(translated).trim()
+    }
+  }
+  const base = doc?.[field]
+  return base && String(base).trim() ? String(base).trim() : fallback
+}
+
+export async function getPersona(lang = 'en') {
   const defaults = getDefaultPersona()
-  if (!isDbConnected()) return defaults
+  const baseTranslations = {
+    am: emptyLocalizedSections(),
+    om: emptyLocalizedSections(),
+  }
+
+  if (!isDbConnected()) {
+    return { ...defaults, translations: baseTranslations }
+  }
 
   try {
     const doc = await Profile.findOne({ key: 'owner' }).lean()
-    if (!doc) return defaults
+    if (!doc) return { ...defaults, translations: baseTranslations }
+
+    const translations = {
+      am: { ...emptyLocalizedSections(), ...(doc.translations?.am || {}) },
+      om: { ...emptyLocalizedSections(), ...(doc.translations?.om || {}) },
+    }
+
     return {
       displayName: doc.displayName || defaults.displayName,
       headline: doc.headline || defaults.headline,
       location: doc.location || defaults.location,
-      bio: doc.bio || defaults.bio,
-      services: doc.services || defaults.services,
-      myWork: doc.myWork || defaults.myWork,
-      prices: doc.prices || defaults.prices,
-      contactInfo: doc.contactInfo || defaults.contactInfo,
+      bio: pickLocalized(doc, lang, 'bio', defaults.bio),
+      services: pickLocalized(doc, lang, 'services', defaults.services),
+      myWork: pickLocalized(doc, lang, 'myWork', defaults.myWork),
+      prices: pickLocalized(doc, lang, 'prices', defaults.prices),
+      contactInfo: pickLocalized(doc, lang, 'contactInfo', defaults.contactInfo),
       extraInstructions: doc.extraInstructions || defaults.extraInstructions,
+      translations,
     }
   } catch (error) {
     console.error('[Persona] Failed to load profile:', error.message)
-    return defaults
+    return { ...defaults, translations: baseTranslations }
   }
 }
 
 /**
- * Loads ONLY owner-authored public knowledge from MongoDB (Profile + Notes).
+ * Tokenizes English, Amharic (Ethiopic), and Afaan Oromo (Qubee) text
+ * for lightweight keyword relevance scoring without external ML packages.
+ */
+function tokenize(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w.length >= 2)
+}
+
+/**
+ * Selects the most relevant FAQs for a visitor's question across EN/AM/OM.
+ * - If total FAQs <= limit, returns all FAQs so nothing is ever skipped.
+ * - If larger (50–500+ items), ranks by keyword overlap and returns top `limit`.
+ */
+export function selectRelevantFaqs(faqs, query, lang = 'en', limit = 15) {
+  if (!Array.isArray(faqs) || faqs.length === 0) return []
+  if (faqs.length <= limit) return faqs
+
+  const queryTokens = new Set(tokenize(query))
+  if (queryTokens.size === 0) return faqs.slice(0, limit)
+
+  const scored = faqs.map((faq) => {
+    const haystack = [
+      faq.question,
+      faq.answer,
+      faq.category,
+      faq.translations?.am?.question,
+      faq.translations?.am?.answer,
+      faq.translations?.om?.question,
+      faq.translations?.om?.answer,
+    ]
+      .filter(Boolean)
+      .join(' ')
+    const tokens = tokenize(haystack)
+    let score = 0
+    for (const token of tokens) {
+      if (queryTokens.has(token)) score += 2
+    }
+    // Slight boost when the FAQ already has a native translation in the user's language
+    if ((lang === 'am' || lang === 'om') && faq.translations?.[lang]?.answer?.trim()) {
+      score += 0.5
+    }
+    return { faq, score }
+  })
+
+  scored.sort((a, b) => b.score - a.score)
+  return scored.slice(0, limit).map((item) => item.faq)
+}
+
+function formatLocalizedFaq(faq, lang) {
+  const tr = lang === 'am' || lang === 'om' ? faq.translations?.[lang] : null
+  const q = tr?.question?.trim() || faq.question
+  const a = tr?.answer?.trim() || faq.answer
+  return { question: q, answer: a }
+}
+
+/**
+ * Loads ONLY owner-authored public knowledge from MongoDB (Profile + FAQs + Notes).
  * Never exposes private Tasks, ContactRequests, or other users' MessageLogs.
  */
 async function loadMongoKnowledgeBase() {
@@ -135,7 +261,10 @@ async function loadMongoKnowledgeBase() {
   try {
     const [profileDoc, faqs, notes] = await Promise.all([
       Profile.findOne({ key: 'owner' }).lean(),
-      Faq.find({}, { question: 1, answer: 1, category: 1 }).sort({ createdAt: 1 }).limit(40).lean(),
+      Faq.find({}, { question: 1, answer: 1, category: 1, translations: 1 })
+        .sort({ createdAt: 1 })
+        .limit(250)
+        .lean(),
       Note.find({}, { title: 1, content: 1, category: 1 }).sort({ updatedAt: -1 }).limit(25).lean(),
     ])
     return {
@@ -278,9 +407,15 @@ export function generateSocialHookTemplates(topic) {
 /**
  * Strictly grounded system prompt using ONLY data loaded from MongoDB.
  */
-function buildStrictSystemPrompt(kb, lang) {
+function buildStrictSystemPrompt(kb, lang, query = '') {
   const p = kb.profile || {}
   const ownerName = p.displayName || process.env.OWNER_NAME || 'Marelign'
+  const bio = pickLocalized(p, lang, 'bio', '(not provided)')
+  const services = pickLocalized(p, lang, 'services', '(not provided)')
+  const myWork = pickLocalized(p, lang, 'myWork', '(not provided)')
+  const prices = pickLocalized(p, lang, 'prices', '(not provided)')
+  const contactInfo = pickLocalized(p, lang, 'contactInfo', '(not provided)')
+
   const languageRule =
     lang === 'am'
       ? 'LANGUAGE RULE: Reply strictly in natural, polite Amharic (አማርኛ). Translate facts faithfully from the MONGODB DATA if needed without adding any new facts.'
@@ -298,10 +433,14 @@ function buildStrictSystemPrompt(kb, lang) {
   const contactButtonName =
     lang === 'am' ? 'አግኙኝ' : lang === 'om' ? 'Na qunnamaa' : 'Contact me'
 
+  const relevantFaqs = selectRelevantFaqs(kb.faqs || [], query, lang, 15)
   const faqsBlock =
-    kb.faqs && kb.faqs.length > 0
-      ? kb.faqs
-          .map((f, i) => `Q${i + 1}: ${f.question}\nA${i + 1}: ${f.answer}`)
+    relevantFaqs.length > 0
+      ? relevantFaqs
+          .map((f, i) => {
+            const loc = formatLocalizedFaq(f, lang)
+            return `Q${i + 1}: ${loc.question}\nA${i + 1}: ${loc.answer}`
+          })
           .join('\n\n')
       : '(No FAQs stored yet.)'
 
@@ -329,17 +468,17 @@ function buildStrictSystemPrompt(kb, lang) {
     `Headline: ${p.headline || '(not provided)'}`,
     `Location: ${p.location || '(not provided)'}`,
     ``,
-    `About me:\n${p.bio || '(not provided)'}`,
+    `About me:\n${bio}`,
     ``,
-    `Services:\n${p.services || '(not provided)'}`,
+    `Services:\n${services}`,
     ``,
-    `My work:\n${p.myWork || '(not provided)'}`,
+    `My work:\n${myWork}`,
     ``,
-    `Prices:\n${p.prices || '(not provided)'}`,
+    `Prices:\n${prices}`,
     ``,
-    `Contact info:\n${p.contactInfo || '(not provided)'}`,
+    `Contact info:\n${contactInfo}`,
     ``,
-    `FAQs:\n${faqsBlock}`,
+    `Relevant FAQs:\n${faqsBlock}`,
     ``,
     `Owner notes / extra facts:\n${notesBlock}`,
     ``,
@@ -353,7 +492,62 @@ function getUnsureOrErrorReply(lang, reason = 'unsure', ownerName = 'Marelign') 
   return strings.unsure(ownerName)
 }
 
-async function callGeminiApi(prompt, systemPrompt, contextText) {
+/**
+ * Detects when the AI couldn't answer from MongoDB data and offered "Contact me".
+ * Used by the Unanswered Questions Tracker in the Admin Dashboard.
+ */
+export function detectUnansweredReply(replyText, usedAi = false) {
+  if (!usedAi) return true
+  const text = String(replyText || '').toLowerCase()
+  const markers = [
+    "don't have that exact detail",
+    "do not have that exact detail",
+    "never want to guess",
+    "don't have that information",
+    "not in my info",
+    "not sure about",
+    "tap \"contact me\"",
+    "tap 'contact me'",
+    "send /contact",
+    "ዝርዝር መረጃ ስለሌለኝ",
+    "መገመት አልፈልግም",
+    "«አግኙኝ»",
+    "tilmaamuu hin barbaadu",
+    "odeeffannoon mirkanaa'e",
+    "\"na qunnamaa\"",
+  ]
+  return markers.some((m) => text.includes(m))
+}
+
+/**
+ * Loads the last `limit` chat/voice turns for a Telegram user so follow-up
+ * questions ("What about monthly?") work naturally while staying grounded.
+ */
+async function loadRecentHistory(telegramUserId, limit = 4) {
+  if (!telegramUserId || !isDbConnected()) return []
+  try {
+    const docs = await MessageLog.find(
+      {
+        telegramUserId: String(telegramUserId),
+        command: { $in: ['chat', '/ask', 'voice'] },
+      },
+      { userMessage: 1, botReply: 1 },
+    )
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean()
+
+    return docs.reverse().map((d) => ({
+      user: String(d.userMessage || '').slice(0, 600),
+      model: String(d.botReply || '').replace(/^🎤[^:]+:\s*"[^"]*"\s*/i, '').slice(0, 800),
+    }))
+  } catch (error) {
+    console.error('[Memory] Failed to load recent history:', error.message)
+    return []
+  }
+}
+
+async function callGeminiApi(prompt, systemPrompt, contextText, history = []) {
   const apiKey = process.env.GEMINI_API_KEY?.trim()
   const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite'
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
@@ -361,6 +555,13 @@ async function callGeminiApi(prompt, systemPrompt, contextText) {
   const userContent = contextText
     ? `${contextText}\n\nQuestion:\n${prompt}`
     : prompt
+
+  const contents = []
+  for (const turn of history) {
+    if (turn.user) contents.push({ role: 'user', parts: [{ text: turn.user }] })
+    if (turn.model) contents.push({ role: 'model', parts: [{ text: turn.model }] })
+  }
+  contents.push({ role: 'user', parts: [{ text: userContent }] })
 
   const response = await fetch(url, {
     method: 'POST',
@@ -373,12 +574,7 @@ async function callGeminiApi(prompt, systemPrompt, contextText) {
       system_instruction: {
         parts: [{ text: systemPrompt }],
       },
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: userContent }],
-        },
-      ],
+      contents,
       generationConfig: {
         // Low temperature keeps replies strictly grounded in MongoDB data
         temperature: 0.2,
@@ -412,13 +608,20 @@ async function callGeminiApi(prompt, systemPrompt, contextText) {
   return text
 }
 
-async function callOpenAiApi(prompt, systemPrompt, contextText) {
+async function callOpenAiApi(prompt, systemPrompt, contextText, history = []) {
   const apiKey = process.env.OPENAI_API_KEY?.trim()
   const model = process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini'
 
   const userContent = contextText
     ? `${contextText}\n\nQuestion:\n${prompt}`
     : prompt
+
+  const messages = [{ role: 'system', content: systemPrompt }]
+  for (const turn of history) {
+    if (turn.user) messages.push({ role: 'user', content: turn.user })
+    if (turn.model) messages.push({ role: 'assistant', content: turn.model })
+  }
+  messages.push({ role: 'user', content: userContent })
 
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -429,10 +632,7 @@ async function callOpenAiApi(prompt, systemPrompt, contextText) {
     signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userContent },
-      ],
+      messages,
       temperature: 0.2,
       max_tokens: 600,
     }),
@@ -454,11 +654,15 @@ async function callOpenAiApi(prompt, systemPrompt, contextText) {
 }
 
 /**
- * Answers a typed question using ONLY Marelign's MongoDB data.
- * Replies in Amharic or English to match the user, never invents facts,
- * offers "Contact me" when unsure or on API error.
+ * Answers a typed or transcribed question using ONLY Marelign's MongoDB data,
+ * with short-term multi-turn conversation memory per Telegram user.
  */
-export async function askAssistant(prompt, contextText = '', preferredLang = 'auto') {
+export async function askAssistant(
+  prompt,
+  contextText = '',
+  preferredLang = 'auto',
+  telegramUserId = '',
+) {
   const trimmed = String(prompt || '').trim()
   const lang = detectLanguage(trimmed, preferredLang)
   const fallbackName = process.env.OWNER_NAME || 'Marelign'
@@ -467,34 +671,47 @@ export async function askAssistant(prompt, contextText = '', preferredLang = 'au
     return {
       reply: t(lang).unsure(fallbackName),
       usedAi: false,
+      isUnanswered: true,
       provider: getAiProviderName(),
       language: lang,
     }
   }
 
   // Strictly require MongoDB data so the AI never answers from imagination
-  const kb = await loadMongoKnowledgeBase()
+  const [kb, history] = await Promise.all([
+    loadMongoKnowledgeBase(),
+    loadRecentHistory(telegramUserId, 4),
+  ])
+
   if (!kb.available) {
     return {
       reply: getUnsureOrErrorReply(lang, 'unsure', fallbackName),
       usedAi: false,
+      isUnanswered: true,
       provider: 'MongoDB Unavailable',
       language: lang,
     }
   }
 
   const ownerName = kb.profile?.displayName || fallbackName
-  const systemPrompt = buildStrictSystemPrompt(kb, lang)
+  const systemPrompt = buildStrictSystemPrompt(kb, lang, trimmed)
 
   if (process.env.GEMINI_API_KEY?.trim()) {
     try {
-      const reply = await callGeminiApi(trimmed, systemPrompt, contextText)
-      return { reply, usedAi: true, provider: getAiProviderName(), language: lang }
+      const reply = await callGeminiApi(trimmed, systemPrompt, contextText, history)
+      return {
+        reply,
+        usedAi: true,
+        isUnanswered: detectUnansweredReply(reply, true),
+        provider: getAiProviderName(),
+        language: lang,
+      }
     } catch (error) {
       console.error('[AI] Gemini call failed:', error.message)
       return {
         reply: getUnsureOrErrorReply(lang, 'error', ownerName),
         usedAi: false,
+        isUnanswered: true,
         provider: 'Fallback (API Error)',
         error: error.message,
         language: lang,
@@ -504,13 +721,20 @@ export async function askAssistant(prompt, contextText = '', preferredLang = 'au
 
   if (process.env.OPENAI_API_KEY?.trim()) {
     try {
-      const reply = await callOpenAiApi(trimmed, systemPrompt, contextText)
-      return { reply, usedAi: true, provider: getAiProviderName(), language: lang }
+      const reply = await callOpenAiApi(trimmed, systemPrompt, contextText, history)
+      return {
+        reply,
+        usedAi: true,
+        isUnanswered: detectUnansweredReply(reply, true),
+        provider: getAiProviderName(),
+        language: lang,
+      }
     } catch (error) {
       console.error('[AI] OpenAI call failed:', error.message)
       return {
         reply: getUnsureOrErrorReply(lang, 'error', ownerName),
         usedAi: false,
+        isUnanswered: true,
         provider: 'Fallback (API Error)',
         error: error.message,
         language: lang,
@@ -521,6 +745,7 @@ export async function askAssistant(prompt, contextText = '', preferredLang = 'au
   return {
     reply: getUnsureOrErrorReply(lang, 'unsure', ownerName),
     usedAi: false,
+    isUnanswered: true,
     provider: 'Free Built-In Mode',
     language: lang,
   }
